@@ -1,11 +1,10 @@
 local utils = require "src.utils"
-local mp_utils = require "mp.utils"
 local db = require "src.db"
 local bangumi_api = require "src.bangumi_api"
 local sync_context = require "src.services.sync_context"
 local config = require "src.config"
-local episode_matcher = require "src.episode_matcher"
 local storage_gate = require "src.core.storage_gate"
+local match_identity = require "src.match_identity"
 
 local M = {}
 
@@ -243,60 +242,17 @@ local function get_current_file_path()
   return mp.command_native({"normalize-path", file_path})
 end
 
-local function extract_episode_no_from_filename(file_path)
-  if file_path and file_path ~= "" then
-    local filename = file_path:match("([^/\\]+)$") or file_path
-    local parsed = utils.extract_info_from_filename(filename)
-    if parsed and type(parsed.episode) == "number" then
-      return parsed.episode
-    end
+-- 详情面板和刷新共用播放时的单集 ID，缺失时再从缓存或已解析的集数恢复。
+function M.resolve_runtime_episode_id(bgm_id, record, identity)
+  local current_id = CurrentEpisodeInfo and tonumber(CurrentEpisodeInfo.episodeId)
+  if current_id then return current_id end
+  if record and not record.manual_bgm and record.dandanplay_id then
+    return record.dandanplay_id
   end
-  return nil
+  if bgm_id and identity.episode_no then
+    return tonumber(bgm_id) * 10000 + identity.episode_no
+  end
 end
-
-local function resolve_episode_no(file_path, episode_id)
-  local current_ep = CurrentEpisodeInfo and CurrentEpisodeInfo.episodeEp or nil
-  if type(current_ep) == "number" and current_ep > 0 then
-    return current_ep
-  end
-
-  local current_episode_id = CurrentEpisodeInfo and tonumber(CurrentEpisodeInfo.episodeId) or nil
-  if current_episode_id then
-    return current_episode_id % 10000
-  end
-
-  if episode_id then
-    return tonumber(episode_id) % 10000
-  end
-
-  return extract_episode_no_from_filename(file_path)
-end
-
-local function resolve_runtime_episode_id(file_path, bgm_id, db_record)
-  local manual_bgm_mode = db_record
-    and db_record.manual == true
-    and tonumber(db_record.bgm_id)
-    and tonumber(bgm_id)
-    and tonumber(db_record.bgm_id) == tonumber(bgm_id)
-  if manual_bgm_mode then
-    local ep = extract_episode_no_from_filename(file_path)
-    if not ep then
-      return nil, nil
-    end
-    return tonumber(bgm_id) * 10000 + ep, ep
-  end
-
-  local episode_id = db_record and db_record.dandanplay_id or nil
-  if not episode_id and CurrentEpisodeInfo and CurrentEpisodeInfo.episodeId then
-    episode_id = tonumber(CurrentEpisodeInfo.episodeId)
-  end
-  local ep = resolve_episode_no(file_path, episode_id)
-  if not episode_id and bgm_id and ep then
-    episode_id = tonumber(bgm_id) * 10000 + ep
-  end
-  return episode_id, ep
-end
-
 
 local function get_user_episodes_cached(episode_id, bgm_id, opts)
   if sync_context and sync_context.get_user_episodes_cached then
@@ -415,8 +371,9 @@ function M.fetch_episodes(opts, anime_info)
     return utils.subprocess_err()
   end
   local file_path = get_current_file_path()
-  local db_record = file_path and db.get({path = file_path}) or nil
-  local runtime_episode_id = resolve_runtime_episode_id(file_path, info.bgm_id, db_record)
+  local identity = match_identity.get_current()
+  local db_record = file_path and db.get({path = file_path, cache_key = identity.cache_key}) or nil
+  local runtime_episode_id = M.resolve_runtime_episode_id(info.bgm_id, db_record, identity)
 
   if not runtime_episode_id then
     mp.msg.error("无法定位当前集，刷新剧集失败")
@@ -447,212 +404,6 @@ end
 
 -- 更新剧集状态
 function M.update_episode(opts)
-  opts = opts or {}
-  if not is_auto_mark_enabled(opts) then
-    return {
-      execute = function()
-        return {disabled = true, skipped = true}
-      end,
-      async = function(cb)
-        if cb and cb.resp then
-          cb.resp({disabled = true, skipped = true})
-        end
-      end,
-    }
-  end
-
-  local info = opts.anime_info or AnimeInfo
-  local storage_config = resolve_storage_config(opts)
-  if not info or not info.bgm_id then
-    mp.msg.error("未匹配到Bangumi ID，更新剧集失败")
-    return utils.subprocess_err()
-  end
-
-  local collection_update_message = nil
-  local collection_resp = M.mark_bangumi_collection_watching(info).execute()
-  if collection_resp and collection_resp.update_message then
-    collection_update_message = collection_resp.update_message
-  elseif not collection_resp then
-    mp.msg.warn("收藏状态检测失败，继续更新单集状态")
-  end
-  
-  local file_path = get_current_file_path()
-  local db_record = db.get({path = file_path})
-  local manual_bgm_mode = db_record
-    and db_record.manual == true
-    and tonumber(db_record.bgm_id)
-    and tonumber(info.bgm_id)
-    and tonumber(db_record.bgm_id) == tonumber(info.bgm_id)
-
-  local episode_id, ep = resolve_runtime_episode_id(file_path, info.bgm_id, db_record)
-  if not episode_id or not ep then
-    mp.msg.error("无法定位当前集")
-    return utils.subprocess_err()
-  end
-
-  local episodes_path = db.get_path(episode_id, "episodes")
-  local file = io.open(episodes_path, "r")
-  local episodes_data = nil
-  if not file then
-    episodes_data = get_user_episodes_cached(episode_id, info.bgm_id, {force_refresh = true})
-    if not episodes_data then
-      mp.msg.error("剧集文件不存在且拉取失败: " .. episodes_path)
-      return utils.subprocess_err()
-    end
-  else
-    local content = file:read("*all")
-    file:close()
-    episodes_data = mp_utils.parse_json(content)
-  end
-  
-  if not episodes_data or not episodes_data.data then
-    mp.msg.error("无法解析剧集文件")
-    return utils.subprocess_err()
-  end
-  
-  local episodes = episodes_data.data
-  local bgm_episode_id = nil
-  local episode = nil
-  local match_result = nil
-  local function mark_episode_watched(ep_info)
-    if not ep_info then
-      return false
-    end
-    local changed = false
-    if ep_info.type ~= 2 then
-      ep_info.type = 2
-      changed = true
-    end
-    return changed
-  end
-  local function persist_episodes_if_needed(changed)
-    if not changed then
-      return
-    end
-    local out = io.open(episodes_path, "w")
-    if out then
-      out:write(mp_utils.format_json(episodes_data) or "{}")
-      out:close()
-    end
-  end
-  
-  if not manual_bgm_mode then
-    local direct_bgm_episode_id = CurrentEpisodeInfo and tonumber(CurrentEpisodeInfo.bgmEpisodeId) or nil
-    if direct_bgm_episode_id then
-      bgm_episode_id = direct_bgm_episode_id
-      for _, ep_info in ipairs(episodes) do
-        if ep_info.episode and tonumber(ep_info.episode.id) == bgm_episode_id then
-          episode = ep_info
-          break
-        end
-      end
-    end
-  end
-
-  if not bgm_episode_id then
-    match_result = episode_matcher.match_by_number(episodes, ep)
-    local matched = match_result and match_result.target or nil
-    if matched and matched.episode then
-      episode = matched
-      bgm_episode_id = matched.episode.id
-    end
-  end
-  if manual_bgm_mode then
-    mp.msg.verbose(
-      string.format(
-        "bangumi_service: manual_bgm 匹配 mode=%s reason=%s parsed_no=%s max_main_ep=%s",
-        tostring(match_result and match_result.mode),
-        tostring(match_result and match_result.reason),
-        tostring(ep),
-        tostring(match_result and match_result.stats and match_result.stats.max_main_ep)
-      )
-    )
-    if match_result and match_result.reason == "sort_fallback_parsed_gt_max_ep" then
-      mp.msg.verbose("bangumi_service: 检测到累计编号映射，已使用 sort 兜底")
-    end
-  end
-
-  if not bgm_episode_id and not manual_bgm_mode then
-    local title = CurrentEpisodeInfo and CurrentEpisodeInfo.episodeTitle or ""
-    local max_conf = 0
-    local max_idx = nil
-
-    for i, ep_info in ipairs(episodes) do
-      local ep_name = ep_info.episode and ep_info.episode.name or ""
-      local ep_name_cn = ep_info.episode and ep_info.episode.name_cn or ""
-      local conf = math.max(
-        utils.fuzzy_match_title(title, ep_name),
-        utils.fuzzy_match_title(title, ep_name_cn)
-      )
-      if conf > max_conf then
-        max_conf = conf
-        max_idx = i
-      end
-    end
-
-    if max_idx and max_conf >= 0.8 then
-      episode = episodes[max_idx]
-      bgm_episode_id = episode and episode.episode and episode.episode.id or nil
-    end
-  end
-  
-  if not bgm_episode_id then
-    if manual_bgm_mode then
-      mp.msg.error(
-        string.format(
-          "无法找到对应的剧集: parsed_no=%s max_main_ep=%s mode=%s reason=%s",
-          tostring(ep),
-          tostring(match_result and match_result.stats and match_result.stats.max_main_ep),
-          tostring(match_result and match_result.mode),
-          tostring(match_result and match_result.reason)
-        )
-      )
-    else
-      mp.msg.error("无法找到对应的剧集，请手动匹配修正")
-    end
-    return utils.subprocess_err()
-  end
-
-  do
-    local changed = mark_episode_watched(episode)
-    persist_episodes_if_needed(changed)
-    local queue_result = queue_pending_episode(storage_config, info.bgm_id, bgm_episode_id, opts)
-    return {
-      execute = function()
-        return {
-          progress = ep,
-          total = #episodes,
-          deferred = queue_result.deferred == true,
-          flushed = queue_result.flushed == true,
-          flush_failed = queue_result.flush_failed == true,
-          queued_count = queue_result.queued_count,
-          batch_sync_threshold = queue_result.threshold,
-          storage_key = storage_config and storage_config.key,
-          episodes_data = episodes_data,
-          collection_update_message = collection_update_message,
-        }
-      end,
-      async = function(cb)
-        if cb and cb.resp then
-          cb.resp({
-            progress = ep,
-            total = #episodes,
-            deferred = queue_result.deferred == true,
-            flushed = queue_result.flushed == true,
-            flush_failed = queue_result.flush_failed == true,
-            queued_count = queue_result.queued_count,
-            batch_sync_threshold = queue_result.threshold,
-            storage_key = storage_config and storage_config.key,
-            episodes_data = episodes_data,
-            collection_update_message = collection_update_message,
-          })
-        end
-      end,
-    }
-  end
-end
-
-M.update_episode = function(opts)
   opts = opts or {}
   local batch = opts.batch == true
   local status = tonumber(opts.status) or 2

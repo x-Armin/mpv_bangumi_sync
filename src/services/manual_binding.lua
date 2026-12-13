@@ -55,6 +55,16 @@ function M.find_episode(episodes, binding)
   return nil
 end
 
+function M.subject_label(subject)
+  for _, field in ipairs({"name_cn", "name"}) do
+    local name = subject[field]
+    if type(name) == "string" and name:find("%S") then
+      return name:match("^%s*(.-)%s*$")
+    end
+  end
+  return "#" .. tostring(subject.id)
+end
+
 function M.episode_label(episode)
   local types = {[0] = "本篇", [1] = "特别篇", [2] = "OP", [3] = "ED", [4] = "预告", [5] = "MAD", [6] = "其他"}
   local name = episode.name_cn
