@@ -8,8 +8,6 @@ local config = require "src.config"
 local json_store = require "src.core.json_store"
 local storage_gate = require "src.core.storage_gate"
 local episode_matcher = require "src.episode_matcher"
-local title_guess = require "src.title_guess"
-local title_variants = require "src.title_variants"
 local manual_binding = require "src.services.manual_binding"
 local match_identity = require "src.match_identity"
 
@@ -204,135 +202,6 @@ local function format_match_results(matches)
     })
   end
   return match_list
-end
-
-local function split_file_path(path)
-  local dir_path = path:match("^(.+)/[^/]+$") or path:match("^(.+)\\[^\\]+$") or ""
-  local filename = path:match("([^/\\]+)$") or path
-  return dir_path, filename
-end
-
-local function append_unique(list, seen, value)
-  if not value or value == "" or seen[value] then
-    return
-  end
-  seen[value] = true
-  list[#list + 1] = value
-end
-
-local function collect_title_variants(title)
-  local variants = {}
-  local seen = {}
-  for _, value in ipairs(title_variants.normalized_variants(title) or {}) do
-    append_unique(variants, seen, value)
-  end
-  append_unique(variants, seen, title_guess.normalize_title(title))
-  return variants
-end
-
-local function normalized_titles_match(left, right)
-  local left_variants = collect_title_variants(left)
-  local right_variants = collect_title_variants(right)
-  for _, a in ipairs(left_variants) do
-    for _, b in ipairs(right_variants) do
-      if a == b then
-        return true
-      end
-      if #a >= 6 and #b >= 6 and (a:find(b, 1, true) or b:find(a, 1, true)) then
-        return true
-      end
-    end
-  end
-  return utils.fuzzy_match_title(left or "", right or "") >= 0.72
-end
-
-local function filename_matches_title(filename, cached_title)
-  local current_info = utils.extract_info_from_filename(filename or "")
-  local current_title = current_info and current_info.title or nil
-  if not current_title or not cached_title then
-    return false
-  end
-  return normalized_titles_match(current_title, cached_title)
-end
-
-local function folder_entry_matches_current(entries, filename)
-  local current_info = utils.extract_info_from_filename(filename or "")
-  local current_title = current_info and current_info.title or nil
-  if not current_title then
-    return false
-  end
-  for cached_filename, _ in pairs(entries or {}) do
-    if cached_filename ~= filename then
-      local cached_info = utils.extract_info_from_filename(cached_filename or "")
-      local cached_title = cached_info and cached_info.title or nil
-      if cached_title and normalized_titles_match(current_title, cached_title) then
-        return true
-      end
-    end
-  end
-  return false
-end
-
-local function anime_info_matches_filename(anime_info, filename)
-  if not anime_info then
-    return false
-  end
-  local candidates = {
-    anime_info.animeTitle,
-    anime_info.searchKeyword,
-  }
-  for _, item in ipairs(anime_info.titles or {}) do
-    candidates[#candidates + 1] = item and item.title or nil
-  end
-  for _, title in ipairs(candidates) do
-    if filename_matches_title(filename, title) then
-      return true
-    end
-  end
-  return false
-end
-
-local function can_use_autoload_source(video_source, sync_state, episode_id)
-  if not episode_id or video_source.identity.scope == "file" then
-    return false
-  end
-  local cache_info = sync_state and sync_state.cache_info or nil
-  if video_source.identity.title_source == "directory" and cache_info and cache_info.anime_id then
-    return true
-  end
-  if folder_entry_matches_current(cache_info and cache_info.entries, video_source.filename) then
-    return true
-  end
-
-  local episode_info = db.get_episode_info(episode_id)
-  if episode_info and filename_matches_title(video_source.filename, episode_info.animeTitle) then
-    return true
-  end
-
-  local anime_info = json_store.read(db.get_path(episode_id, "info"), {
-    max_age = INFO_CACHE_MAX_AGE,
-    validate = function(data)
-      return data and (data.animeTitle or data.searchKeyword or data.titles)
-    end,
-  })
-  if anime_info_matches_filename(anime_info, video_source.filename) then
-    return true
-  end
-
-  mp.msg.verbose(
-    string.format(
-      "sync_context: autoload cache mismatch dir=%s filename=%s episode_id=%s",
-      tostring(video_source.dir_path),
-      tostring(video_source.filename),
-      tostring(episode_id)
-    )
-  )
-  return false
-end
-
-local function find_target_episode(episodes, episode_no)
-  local match = episode_matcher.match_by_number(episodes, episode_no)
-  return match and match.target or nil, match
 end
 
 local function get_subject_cached(bgm_id, episode_id, opts)
@@ -582,15 +451,9 @@ local function video_source_process(sync_opts)
     }
   end
 
-  local dir_path, filename
-  if is_remote_file then
-    dir_path = select(1, split_file_path(file_path))
-    filename = remote_video_info.filename
-  else
-    dir_path, filename = split_file_path(file_path)
-  end
-
-  local identity = match_identity.get_current()
+  local filename = is_remote_file and remote_video_info.filename or file_path:match("([^/\\]+)$")
+  local identity = is_remote_file and match_identity.get_current()
+    or match_identity.for_local_path(file_path, storage_config.matched_storage)
   local cache_key = identity.cache_key
   if not cache_key then
     mp.msg.verbose("sync_context: 无法生成标题季度缓存键，跳过本地匹配缓存")
@@ -599,7 +462,6 @@ local function video_source_process(sync_opts)
   return {
     status = "ok",
     file_path = file_path,
-    dir_path = dir_path,
     filename = filename,
     cache_key = cache_key,
     identity = identity,
@@ -610,7 +472,6 @@ local function video_source_process(sync_opts)
 end
 
 -- 从 DB 读取当前文件已保存的同步状态，包括文件记录、标题季度记录和手动 Bangumi 绑定。
--- 返回 sync_state 表，包含 db_record、cache_info、manual_bgm_id 和 episode_id。
 local function load_sync_state_from_db(sync_opts, video_source)
   local db_record = db.get({path = video_source.file_path, cache_key = video_source.cache_key})
   mp.msg.verbose(
@@ -624,16 +485,27 @@ local function load_sync_state_from_db(sync_opts, video_source)
   local cache_info = db.get_cache_info(video_source.cache_key)
   local binding = not sync_opts.force_episode_id and manual_binding.get() or nil
   local manual_bgm_id = binding and binding.subject_id or sync_opts.force_manual_bgm_id
-  if not manual_bgm_id and cache_info and cache_info.manual and cache_info.bgm_id then
-    manual_bgm_id = tonumber(cache_info.bgm_id)
+  local saved_id = db_record and db_record.dandanplay_id
+  local stale = false
+  if saved_id and not video_source.is_remote_file then
+    -- 推算结果每次都要满足当前的编号规则。旧记录中与文件集数矛盾的 ID 重新匹配。
+    local number = video_source.identity.episode_no
+    stale = not db_record.inferred and number and number ~= (db_record.file_episode or saved_id % 10000)
+    if db_record.inferred or stale then saved_id = nil end
   end
 
+  -- 明确的单集绑定、实际文件匹配优先于从其他文件继承的番剧绑定。
+  local numbering, conflict
+  if not manual_bgm_id and not sync_opts.force_episode_id and not saved_id then
+    manual_bgm_id, numbering, conflict = episode_matcher.manual_subject(video_source.identity, cache_info)
+  end
   return {
-    db_record = db_record,
+    skip_autoload = stale or conflict,
+    numbering = numbering,
     cache_info = cache_info,
     manual_bgm_id = manual_bgm_id,
     manual_binding = binding,
-    episode_id = sync_opts.force_episode_id or (db_record and db_record.dandanplay_id),
+    episode_id = sync_opts.force_episode_id or saved_id,
   }
 end
 
@@ -663,10 +535,11 @@ local function manual_bangumi_context_process(sync_opts, video_source, sync_stat
     return nil
   end
 
-  local file_info = utils.extract_info_from_filename(video_source.filename or "")
   local binding = sync_state.manual_binding
+  local numbering = sync_state.numbering
   local episode_no = binding and (tonumber(binding.episode.ep) or tonumber(binding.episode.sort) or 0)
-    or video_source.identity.episode_no or (file_info and file_info.episode or nil)
+    or video_source.identity.episode_no
+    or (video_source.is_remote_file and utils.extract_info_from_filename(video_source.filename).episode)
   if not episode_no then
     mp.msg.error("无法从文件名解析集数: " .. tostring(video_source.filename))
     return {
@@ -676,6 +549,7 @@ local function manual_bangumi_context_process(sync_opts, video_source, sync_stat
     }
   end
 
+  if numbering then episode_no = episode_no - (numbering.offset or 0) end
   local runtime_episode_id = manual_bgm_id * 10000 + (binding and 0 or episode_no)
   local episodes = get_user_episodes_cached(runtime_episode_id, manual_bgm_id, {
     force_refresh = sync_opts.refresh, all_types = binding ~= nil,
@@ -693,9 +567,18 @@ local function manual_bangumi_context_process(sync_opts, video_source, sync_stat
   if binding then
     target_ep, match_result = manual_binding.find_episode(episodes.data, binding)
   else
-    target_ep, match_result = find_target_episode(episodes.data, episode_no)
+    match_result = episode_matcher.match_by_number(episodes.data, episode_no, {
+      require_unique = not video_source.is_remote_file,
+      field = numbering and numbering.field,
+    })
+    target_ep = match_result.target
   end
   if not target_ep then
+    -- 超出已选条目的正片范围时重新匹配文件，避免用另一个编号字段误选集数。
+    if numbering and match_result.reason ~= "ambiguous_number" then
+      sync_state.skip_autoload = true
+      return nil
+    end
     local stats = match_result and match_result.stats or {}
     mp.msg.error(
       string.format(
@@ -709,7 +592,8 @@ local function manual_bangumi_context_process(sync_opts, video_source, sync_stat
     return {
       status = "error",
       error = "EpisodeMappingNotFound",
-      reason = "BangumiEpisodeNotFound",
+      reason = match_result and match_result.reason == "ambiguous_number"
+        and "AmbiguousEpisodeNumber" or "BangumiEpisodeNotFound",
     }
   end
 
@@ -756,7 +640,8 @@ local function manual_bangumi_context_process(sync_opts, video_source, sync_stat
     bangumiUrl = "https://bgm.tv/subject/" .. tostring(manual_bgm_id),
   }
 
-  db.set_bgm_id(video_source.file_path, manual_bgm_id, video_source.cache_key)
+  local confirmed = binding and episode_matcher.confirm_numbering(video_source.identity, target_ep.episode)
+  db.set_bgm_id(video_source.file_path, manual_bgm_id, video_source.cache_key, confirmed, true)
   if not binding then
     db.set_episode_info(runtime_episode_id, episode_info)
   end
@@ -780,28 +665,21 @@ local function dandanplay_context_process(sync_opts, video_source, sync_state)
 
   if sync_opts.force_episode_id then
     mp.msg.verbose("sync_context: 强制 episode_id=" .. tostring(sync_opts.force_episode_id))
-    db.set_dandanplay_id(video_source.file_path, sync_opts.force_episode_id, video_source.cache_key)
     episode_source = "force"
   end
 
   if not episode_id and not sync_state.skip_autoload then
-    local autoload_id = (not video_source.is_remote_file)
-      and db.get_autoload_source(video_source.cache_key, video_source.filename)
-      or nil
+    local autoload_id = not video_source.is_remote_file
+      and episode_matcher.autoload_id(video_source.identity, sync_state.cache_info)
     if autoload_id then
-      if can_use_autoload_source(video_source, sync_state, autoload_id) then
-        mp.msg.verbose("sync_context: autoload episode_id=" .. tostring(autoload_id))
-        episode_id = autoload_id
-        episode_source = "autoload"
-      else
-        mp.msg.verbose("sync_context: autoload skipped, fallback to dandanplay match")
-      end
-    else
-      mp.msg.verbose("sync_context: 自动加载episode_id失败")
+      mp.msg.verbose("sync_context: autoload episode_id=" .. tostring(autoload_id))
+      episode_id = autoload_id
+      episode_source = "autoload"
     end
   end
 
-  if episode_id then
+  -- 推算出的集数必须存在于该番的剧集列表中，失败后走文件匹配。
+  if episode_id and episode_source ~= "autoload" then
     mp.msg.verbose("sync_context: 当前 episode_id=" .. tostring(episode_id))
     episode_info = db.get_episode_info(episode_id)
     if episode_info then
@@ -814,7 +692,8 @@ local function dandanplay_context_process(sync_opts, video_source, sync_state)
     mp.msg.verbose("sync_context: 匹配候选数=" .. tostring(#matches))
     if #matches > 1 then
       local cache_info = sync_state.cache_info
-      if (not video_source.is_remote_file) and cache_info and cache_info.manual and cache_info.anime_id then
+      if not video_source.is_remote_file and cache_info and cache_info.manual
+        and not cache_info.manual_bgm and cache_info.anime_id then
         for _, match in ipairs(matches) do
           local match_anime_id = math.floor(match.episodeId / 10000)
           if match_anime_id == cache_info.anime_id then
@@ -824,7 +703,6 @@ local function dandanplay_context_process(sync_opts, video_source, sync_state)
             episode_info = match
             episode_id = match.episodeId
             episode_source = "match"
-            db.set_dandanplay_id(video_source.file_path, episode_id, video_source.cache_key)
             db.set_episode_info(episode_id, episode_info)
             break
           end
@@ -835,7 +713,8 @@ local function dandanplay_context_process(sync_opts, video_source, sync_state)
       end
 
       if not episode_id then
-        local info = utils.extract_info_from_filename(video_source.filename)
+        local info = video_source.is_remote_file and utils.extract_info_from_filename(video_source.filename)
+          or {title = video_source.identity.title, episode = video_source.identity.episode_no}
         mp.msg.verbose("sync_context: 匹配结果需要手动选择")
         return {
           status = "select",
@@ -851,7 +730,6 @@ local function dandanplay_context_process(sync_opts, video_source, sync_state)
         mp.msg.verbose("sync_context: 选中匹配 episode_id=" .. tostring(episode_info.episodeId))
         episode_id = episode_info.episodeId
         episode_source = "match"
-        db.set_dandanplay_id(video_source.file_path, episode_id, video_source.cache_key)
         db.set_episode_info(episode_id, episode_info)
       end
     end
@@ -861,12 +739,6 @@ local function dandanplay_context_process(sync_opts, video_source, sync_state)
     mp.msg.error("Match failed: " .. video_source.file_path)
     mp.msg.verbose("sync_context: 匹配后仍未获得 episode_id")
     return {status = "error", error = "MatchNotFound", video = video_source.file_path}
-  end
-
-  if sync_opts.source == "manual" then
-    local anime_id = math.floor(episode_id / 10000)
-    db.set_manual_selection(video_source.file_path, anime_id, video_source.cache_key)
-    mp.msg.verbose("sync_context: 已保存手动 anime_id=" .. tostring(anime_id))
   end
 
   return {
@@ -879,7 +751,8 @@ end
 
 -- 校验 episode_info 是否可用，缺失时从 anime_info 重建并写入缓存。
 -- 成功返回 episode_info 和可能已加载的 anime_info；失败返回 EpisodeInfoError。
-local function episode_info_ensure_or_rebuild(sync_opts, video_source, episode_id, episode_info)
+local function episode_info_ensure_or_rebuild(sync_opts, video_source, result)
+  local episode_id, episode_info = result.episode_id, result.episode_info
   local anime_info = nil
   if not episode_info then
     local anime_id = math.floor(episode_id / 10000)
@@ -897,7 +770,10 @@ local function episode_info_ensure_or_rebuild(sync_opts, video_source, episode_i
     return {status = "error", error = "EpisodeInfoError", episode_id = episode_id}
   end
 
-  db.set_dandanplay_id(video_source.file_path, episode_id, video_source.cache_key)
+  if result.episode_source ~= "db" then
+    db.set_dandanplay_id(video_source.file_path, episode_id, video_source.cache_key,
+      result.episode_source, video_source.identity)
+  end
   return {
     status = "ok",
     episode_info = episode_info,
@@ -995,12 +871,7 @@ local function sync_context_execute(opts)
     return dandanplay_result
   end
 
-  local episode_result = episode_info_ensure_or_rebuild(
-    sync_opts,
-    video_source,
-    dandanplay_result.episode_id,
-    dandanplay_result.episode_info
-  )
+  local episode_result = episode_info_ensure_or_rebuild(sync_opts, video_source, dandanplay_result)
   if episode_result.status ~= "ok"
     and dandanplay_result.episode_source ~= "match"
     and dandanplay_result.episode_source ~= "force" then
@@ -1013,12 +884,7 @@ local function sync_context_execute(opts)
     if dandanplay_result.status ~= "ok" then
       return dandanplay_result
     end
-    episode_result = episode_info_ensure_or_rebuild(
-      sync_opts,
-      video_source,
-      dandanplay_result.episode_id,
-      dandanplay_result.episode_info
-    )
+    episode_result = episode_info_ensure_or_rebuild(sync_opts, video_source, dandanplay_result)
   end
   if episode_result.status ~= "ok" then
     return episode_result

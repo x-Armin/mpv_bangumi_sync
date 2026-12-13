@@ -68,14 +68,26 @@ local function ensure_folder(db, cache_key)
   return folder, cache_key
 end
 
+-- 保留旧的文件名索引。同季不同目录的同名文件可能使用不同的编号方式。
+local function entry_key(folder, filename, path)
+  local previous = folder.entries and folder.entries[filename]
+  if previous and previous.path and path and not utils.is_protocol(path) then
+    local a, b = normalize_path(previous.path), normalize_path(path)
+    if mp.get_property_native("platform") == "windows" then a, b = a:lower(), b:lower() end
+    if a ~= b then return b end
+  end
+  return filename
+end
+
 local function ensure_entry(folder, filename, full_path)
   if not folder or not filename or filename == "" then
     return nil
   end
-  local entry = folder.entries[filename]
+  local key = entry_key(folder, filename, full_path)
+  local entry = folder.entries[key]
   if type(entry) ~= "table" then
     entry = {}
-    folder.entries[filename] = entry
+    folder.entries[key] = entry
   end
   if full_path and full_path ~= "" then
     entry.path = full_path
@@ -83,29 +95,17 @@ local function ensure_entry(folder, filename, full_path)
   return entry
 end
 
+-- 历史记录可能在出现第二个 anime_id 后仍保留第一个值，读取时也要校验。
 local function derive_unique_anime_id(entries)
-  local anime_id = nil
+  local anime_id
   for _, entry in pairs(entries or {}) do
     if entry.dandanplay_id then
       local current = math.floor(entry.dandanplay_id / 10000)
-      if not anime_id then
-        anime_id = current
-      elseif anime_id ~= current then
-        return nil
-      end
+      if anime_id and anime_id ~= current then return nil, true end
+      anime_id = current
     end
   end
-  return anime_id
-end
-
-local function update_folder_anime_id(folder)
-  if not folder or folder.manual then
-    return
-  end
-  local anime_id = derive_unique_anime_id(folder.entries)
-  if anime_id then
-    folder.anime_id = anime_id
-  end
+  return anime_id, false
 end
 
 -- 加载数据库
@@ -159,59 +159,39 @@ function M.get(query)
     return nil
   end
 
+  local function record(entry)
+    if not entry then return nil end
+    folder.last_seen = os.time()
+    save_db(db)
+    return {
+      path = query.path or entry.path,
+      bgm_id = entry.bgm_id or folder.bgm_id,
+      dandanplay_id = entry.dandanplay_id,
+      inferred = entry.inferred,
+      file_episode = entry.file_episode,
+      anime_id = folder.anime_id,
+      manual = folder.manual == true,
+      manual_bgm = entry.manual_bgm == true or (entry.manual_bgm == nil
+        and folder.manual == true and folder.manual_source ~= "dandanplay"),
+    }
+  end
+
   if query.path then
     local _, filename = split_path(query.path)
-    if filename then
-      local entry = folder and folder.entries and folder.entries[filename] or nil
-      if entry then
-        local full_path = query.path or entry.path
-        local now = os.time()
-        if folder then
-          folder.last_seen = now
-          save_db(db)
-        end
-        return {
-          path = full_path,
-          bgm_id = folder.bgm_id,
-          dandanplay_id = entry.dandanplay_id,
-          anime_id = folder.anime_id,
-          manual = folder.manual == true,
-        }
-      end
-    end
-    return nil
+    if not filename or not folder.entries then return nil end
+    return record(folder.entries[entry_key(folder, filename, query.path)])
   end
 
   for _, entry in pairs(folder.entries or {}) do
-    local match = true
-    if query.bgm_id and folder.bgm_id ~= query.bgm_id then
-      match = false
-    end
-    if query.dandanplay_id and entry.dandanplay_id ~= query.dandanplay_id then
-      match = false
-    end
-    if match then
-      local full_path = entry.path
-      local now = os.time()
-      if folder then
-        folder.last_seen = now
-      end
-      save_db(db)
-      return {
-        path = full_path,
-        bgm_id = folder.bgm_id,
-        dandanplay_id = entry.dandanplay_id,
-        anime_id = folder.anime_id,
-        manual = folder.manual == true,
-      }
+    if (not query.bgm_id or (entry.bgm_id or folder.bgm_id) == query.bgm_id)
+      and (not query.dandanplay_id or entry.dandanplay_id == query.dandanplay_id) then
+      return record(entry)
     end
   end
-
-  return nil
 end
 
 -- 设置bgm_id
-function M.set_bgm_id(path, id_, cache_key)
+function M.set_bgm_id(path, id_, cache_key, numbering, manual)
   local db = load_db()
   local _, filename = split_path(path)
   if not filename then
@@ -222,14 +202,18 @@ function M.set_bgm_id(path, id_, cache_key)
   if not entry then
     return false
   end
-  folder.bgm_id = id_
+  if numbering ~= nil or entry.bgm_id ~= id_ then entry.bgm_numbering = numbering or nil end
+  entry.bgm_id = id_
+  entry.manual_bgm = manual == true
+  -- 重播旧文件只更新该文件的记录，不能改写用户选择的默认条目。
+  if not folder.manual or folder.manual_source == "dandanplay" then folder.bgm_id = id_ end
   folder.last_seen = os.time()
   save_db(db)
   return true
 end
 
 -- 设置dandanplay_id
-function M.set_dandanplay_id(path, id_, cache_key)
+function M.set_dandanplay_id(path, id_, cache_key, source, identity)
   local db = load_db()
   local _, filename = split_path(path)
   if not filename then
@@ -241,33 +225,18 @@ function M.set_dandanplay_id(path, id_, cache_key)
     return false
   end
   entry.dandanplay_id = id_
+  entry.inferred = source == "autoload" or nil
+  -- 推算结果和旧缓存不能成为新的编号依据。
+  local confirmed = source == "match" or source == "force"
+  entry.file_episode = confirmed and identity and identity.episode_no or nil
+  entry.numbering_key = entry.file_episode and identity.numbering_key or nil
+  if source == "force" then
+    folder.manual, folder.manual_source = true, "dandanplay"
+    entry.bgm_numbering = nil
+  end
   folder.last_seen = os.time()
-  update_folder_anime_id(folder)
-  save_db(db)
-  return true
-end
-
--- 获取自动加载源
-function M.get_autoload_source(cache_key, filename)
-  if not is_cache_key(cache_key) then
-    return nil
-  end
-  local db = load_db()
-  local folder = db[cache_key]
-  local anime_id = folder and folder.anime_id or nil
-  if not anime_id and folder and folder.entries then
-    anime_id = derive_unique_anime_id(folder.entries)
-  end
-  if not anime_id then
-    return nil
-  end
-
-  local info = utils.extract_info_from_filename(filename)
-  if not info.episode then
-    return nil
-  end
-  
-  return anime_id * 10000 + info.episode
+  folder.anime_id = derive_unique_anime_id(folder.entries)
+  return save_db(db)
 end
 
 function M.get_cache_info(cache_key)
@@ -279,27 +248,15 @@ function M.get_cache_info(cache_key)
   if not folder then
     return nil
   end
+  local anime_id, conflict = derive_unique_anime_id(folder.entries)
   return {
-    anime_id = folder.anime_id,
+    anime_id = anime_id,
+    conflict = conflict,
     bgm_id = folder.bgm_id,
     manual = folder.manual == true,
+    manual_bgm = folder.manual == true and folder.manual_source ~= "dandanplay",
     entries = folder.entries,
   }
-end
-
-function M.set_manual_selection(path_or_dir, anime_id, cache_key)
-  local db = load_db()
-  local folder = ensure_folder(db, cache_key)
-  if not folder then
-    return false
-  end
-  folder.manual = true
-  if anime_id then
-    folder.anime_id = anime_id
-  end
-  folder.last_seen = os.time()
-  save_db(db)
-  return true
 end
 
 function M.set_manual_bgm_id(path_or_dir, bgm_id, cache_key)
@@ -315,11 +272,13 @@ function M.set_manual_bgm_id(path_or_dir, bgm_id, cache_key)
   end
 
   folder.manual = true
+  folder.manual_source = "bangumi"
   folder.bgm_id = id_
   folder.last_seen = os.time()
 
   if filename then
-    ensure_entry(folder, filename, normalized_path)
+    local entry = ensure_entry(folder, filename, normalized_path)
+    entry.bgm_id, entry.bgm_numbering, entry.manual_bgm = id_, nil, true
   end
 
   save_db(db)

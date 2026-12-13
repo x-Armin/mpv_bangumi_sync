@@ -21,23 +21,77 @@ local function get_episode(ep_info)
   return ep_info.episode
 end
 
-local function is_mainline(ep_info)
-  local episode = get_episode(ep_info)
-  local ep_type = episode and to_int(episode.type) or nil
-  return ep_type == 0
+local NUMBER_FIELDS = {"ep", "sort"}
+
+-- 仅从实际匹配的文件推断编号。例：文件 13 命中第 1 话，14 应对应第 2 话。
+function M.autoload_id(identity, cache)
+  if not cache or not cache.anime_id or cache.conflict or identity.scope == "file"
+    or not identity.numbering_key or not identity.episode_no then
+    return nil
+  end
+  local offset
+  for _, entry in pairs(cache.entries or {}) do
+    if entry.numbering_key == identity.numbering_key and entry.file_episode and entry.dandanplay_id then
+      local actual = entry.dandanplay_id % 10000
+      local difference = entry.file_episode - actual
+      if actual < 1 or difference < 0 or (offset and offset ~= difference) then return nil end
+      offset = difference
+    end
+  end
+  -- SxxExx 已明确季内编号，其他格式首次进入新目录时先验证该版本的编号。
+  if not offset and identity.episode_format == "season" then offset = 0 end
+  if not offset then return nil end
+  local episode = identity.episode_no - offset
+  if episode < 1 or episode >= 10000 then return nil end
+  return cache.anime_id * 10000 + episode
 end
 
-local function find_by_field(episodes, parsed_no, field, mainline_only)
-  for _, ep_info in ipairs(episodes or {}) do
-    if (not mainline_only) or is_mainline(ep_info) then
-      local episode = get_episode(ep_info)
-      local value = episode and to_int(episode[field]) or nil
-      if value and value == parsed_no then
-        return ep_info
+-- 用手选正片确定文件编号与季内编号的关系。特殊篇和无集数文件不建立范围。
+function M.confirm_numbering(identity, episode)
+  local n = identity.episode_no
+  if not identity.numbering_key or not n or identity.scope == "file" or tonumber(episode.type) ~= 0 then
+    return nil
+  end
+  local ep, sort = to_int(episode.ep), to_int(episode.sort)
+  if not ep or ep < 1 then ep = nil end
+  if not sort or sort < 1 then sort = nil end
+  if not ep and not sort then return nil end
+  local use_sort = not ep or (n == sort and n ~= ep)
+  return {
+    key = identity.numbering_key,
+    field = use_sort and "sort" or "ep",
+    offset = n - (use_sort and sort or ep),
+    first = ep and math.max(1, n - ep + 1) or n,
+  }
+end
+
+-- 同一目录可能合并了多季。按文件编号选择最近的起点，后一季的起点截断前一季。
+function M.manual_subject(identity, cache)
+  if not cache or not cache.manual_bgm then return nil end
+  local n = identity.episode_no
+  local selected, subject, conflict
+  local scoped = false
+  for _, entry in pairs(cache.entries or {}) do
+    local mapping = entry.bgm_numbering
+    if mapping and entry.bgm_id then
+      local same_key = mapping.key == identity.numbering_key
+      -- 自定义偏移不能跨目录或编号格式传播，也不能覆盖起点之前的文件。
+      if same_key or (mapping.offset or 0) ~= 0 or entry.bgm_id ~= cache.bgm_id then scoped = true end
+      local first = mapping.first or 1
+      if same_key and n and first <= n then
+        if not selected or first > (selected.first or 1) then
+          selected, subject, conflict = mapping, entry.bgm_id, false
+        elseif first == (selected.first or 1) and (subject ~= entry.bgm_id
+          or selected.field ~= mapping.field or (selected.offset or 0) ~= (mapping.offset or 0)) then
+          conflict = true
+        end
       end
     end
   end
-  return nil
+  if conflict then return nil, nil, true end
+  if selected then return subject, selected end
+  -- 多个弹弹play ID 会使默认条目不可靠，但不影响已明确选定的 Bangumi 区间。
+  if not scoped and not cache.conflict then return tonumber(cache.bgm_id) end
 end
 
 function M.match_by_number(episodes, parsed_no, opts)
@@ -58,86 +112,51 @@ function M.match_by_number(episodes, parsed_no, opts)
     }
   end
 
-  local max_main_ep = nil
-  local max_main_sort = nil
-  local main_count = 0
-  for _, ep_info in ipairs(episodes or {}) do
-    if is_mainline(ep_info) then
-      main_count = main_count + 1
-      local episode = get_episode(ep_info)
-      local ep_no = episode and to_int(episode.ep) or nil
-      local sort_no = episode and to_int(episode.sort) or nil
-      if ep_no and (not max_main_ep or ep_no > max_main_ep) then
-        max_main_ep = ep_no
+  local stats = {parsed_no = parsed, main_count = 0, total_count = #(episodes or {})}
+  local main, other = {}, {}
+  local found, ambiguous
+  for _, item in ipairs(episodes or {}) do
+    local episode = get_episode(item)
+    if episode then
+      local mainline = to_int(episode.type) == 0
+      if mainline then stats.main_count = stats.main_count + 1 end
+      local matches = mainline and main or other
+      for _, field in ipairs(NUMBER_FIELDS) do
+        local value = to_int(episode[field])
+        if mainline and value then
+          local key = "max_main_" .. field
+          stats[key] = math.max(stats[key] or value, value)
+        end
+        if value == parsed and (not opts.require_unique or not opts.field or opts.field == field) then
+          matches[field] = matches[field] or item
+          if mainline then
+            if found and found ~= item then ambiguous = true end
+            found = item
+          end
+        end
       end
-      if sort_no and (not max_main_sort or sort_no > max_main_sort) then
-        max_main_sort = sort_no
-      end
     end
   end
 
-  local stats = {
-    parsed_no = parsed,
-    max_main_ep = max_main_ep,
-    max_main_sort = max_main_sort,
-    main_count = main_count,
-    total_count = type(episodes) == "table" and #episodes or 0,
-  }
-
-  local target = find_by_field(episodes, parsed, "ep", true)
-  if target then
-    return {
-      target = target,
-      mode = "ep",
-      reason = "ep_exact",
-      stats = stats,
-    }
+  -- 本地番剧级绑定只接受唯一正片。其他调用保留正片优先、ep 优先的匹配顺序。
+  if opts.require_unique and ambiguous then
+    return {reason = "ambiguous_number", stats = stats}
   end
-
-  target = find_by_field(episodes, parsed, "sort", true)
-  if target then
-    local reason = "sort_fallback"
-    if max_main_ep and parsed > max_main_ep then
-      reason = "sort_fallback_parsed_gt_max_ep"
-    end
+  local matches = main
+  if not opts.require_unique and not main.ep and not main.sort then matches = other end
+  if matches.ep then
+    return {target = matches.ep, mode = "ep", reason = "ep_exact", stats = stats}
+  end
+  if matches.sort then
+    local beyond = stats.max_main_ep and parsed > stats.max_main_ep
     return {
-      target = target,
+      target = matches.sort,
       mode = "sort",
-      reason = reason,
+      reason = beyond and "sort_fallback_parsed_gt_max_ep" or "sort_fallback",
       stats = stats,
     }
   end
-
-  target = find_by_field(episodes, parsed, "ep", false)
-  if target then
-    return {
-      target = target,
-      mode = "ep",
-      reason = "ep_exact",
-      stats = stats,
-    }
-  end
-
-  target = find_by_field(episodes, parsed, "sort", false)
-  if target then
-    local reason = "sort_fallback"
-    if max_main_ep and parsed > max_main_ep then
-      reason = "sort_fallback_parsed_gt_max_ep"
-    end
-    return {
-      target = target,
-      mode = "sort",
-      reason = reason,
-      stats = stats,
-    }
-  end
-
-  return {
-    target = nil,
-    mode = nil,
-    reason = nil,
-    stats = stats,
-  }
+  return {stats = stats}
 end
 
 return M

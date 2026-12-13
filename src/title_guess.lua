@@ -2,60 +2,8 @@ local utils = require "src.utils"
 
 local M = {}
 
-local UTF8_PATTERN = "[\1-\127\194-\244][\128-\191]*"
-local CHINESE_NUM_MAP = {
-  ["零"] = 0, ["一"] = 1, ["二"] = 2, ["三"] = 3, ["四"] = 4,
-  ["五"] = 5, ["六"] = 6, ["七"] = 7, ["八"] = 8, ["九"] = 9,
-  ["十"] = 10, ["百"] = 100, ["千"] = 1000, ["万"] = 10000,
-}
-local function is_chinese_number_text(value)
-  if not value or value == "" then
-    return false
-  end
-  for uchar in tostring(value):gmatch(UTF8_PATTERN) do
-    if not CHINESE_NUM_MAP[uchar] then
-      return false
-    end
-  end
-  return true
-end
-
-local function chinese_to_number(cn)
-  local total = 0
-  local num = 0
-  local unit = 1
-
-  local chars = {}
-  for uchar in cn:gmatch(UTF8_PATTERN) do
-    table.insert(chars, 1, uchar)
-  end
-
-  for _, char in ipairs(chars) do
-    local val = CHINESE_NUM_MAP[char]
-    if val then
-      if val >= 10 then
-        if num == 0 then
-          num = 1
-        end
-        unit = val
-      else
-        total = total + val * unit
-        unit = 1
-        num = 0
-      end
-    end
-  end
-
-  if unit > 1 then
-    total = total + num * unit
-  end
-
-  if total > 0 then
-    return total
-  end
-  return num
-end
-
+local is_chinese_number_text = utils.is_chinese_number_text
+local chinese_to_number = utils.chinese_to_number
 local function clean_name(name)
   return name:gsub("^%[.-%]", " ")
     :gsub("^%(.-%)", " ")
@@ -241,37 +189,6 @@ local function url_tail_decode(str)
     str = str:sub(last_pos)
   end
   return str
-end
-
-local function normalize_path(path)
-  if not path or path == "" then
-    return path
-  end
-  if mp and mp.command_native then
-    local ok, normalized = pcall(mp.command_native, {"normalize-path", path})
-    if ok and normalized then
-      return normalized
-    end
-  end
-  return path
-end
-
-local function split_path(path)
-  if not path or path == "" then
-    return nil, nil
-  end
-  local normalized = normalize_path(path)
-  normalized = normalized:gsub("\\", "/")
-  local dir = normalized:match("^(.+)/[^/]+$")
-  local filename = normalized:match("([^/]+)$")
-  return dir, filename
-end
-
-local function get_parent_directory(path)
-  if path and not utils.is_protocol(path) then
-    return split_path(path)
-  end
-  return nil
 end
 
 local TITLE_WRAPPER_DELIMITERS = {
@@ -559,158 +476,16 @@ local function parse_option_title_candidate(raw_title, source)
   return parse_text_candidate(raw_title, source, true)
 end
 
--- 本地缓存解析保留未知季数，不沿用流媒体标题默认第一季的约定。
--- 目录只提取标题和季数，避免把番剧名中的数字误当成集数。
-function M.parse_local_name(name, is_directory)
-  local text = (name or ""):gsub("[_%.]", " ")
-  local season, conflict
-  local function remember_season(value)
-    value = tonumber(value)
-    if season and value and season ~= value then
-      conflict = true
-    end
-    season = season or value
-    return " "
-  end
-  local compact_season = text:match("%f[%w][sS](%d+)%s*[eE]%d+")
-  if compact_season then
-    remember_season(compact_season)
-  end
-  for _, pattern in ipairs({
-    "%f[%w][sS](%d+)%f[%W]",
-    "%f[%w][sS][eE][aA][sS][oO][nN]%s*(%d+)%f[%D]",
-    "%f[%w](%d+)[nrdsth]+%s+[sS][eE][aA][sS][oO][nN]%f[%W]",
-  }) do
-    text = text:gsub(pattern, remember_season)
-  end
-  for _, word in ipairs({"季", "部"}) do
-    text = text:gsub("(第%s*(.-)%s*" .. word .. ")", function(full, number)
-      number = trim(number)
-      local value = tonumber(number) or (is_chinese_number_text(number) and chinese_to_number(number))
-      return value and remember_season(value) or full
-    end)
-  end
-
-  local parsed = not is_directory and parse_text_candidate(text, "filename", false) or nil
-  if parsed and parsed.season_explicit then
-    remember_season(parsed.season)
-  end
-  local title = is_directory and title_replace(text) or (parsed and parsed.title)
-  local normalized = utils.normalize_search_title(title)
-  if normalized and (normalized:match("^%d+$") or normalized:match("^ep?%d+$")
-    or normalized:match("^s%d+e%d+$")) then
-    title, normalized = nil, nil
-  end
-  local episode = not is_directory and utils.extract_info_from_filename((name or "") .. ".mkv").episode or nil
-  return {
-    title = normalized and trim(title) or nil,
-    normalized_title = normalized,
-    season = season,
-    episode_no = parsed and parsed.episode_no or episode,
-    conflict = conflict == true,
-  }
-end
-
-local function parse_title()
-  local path = mp.get_property("path")
-  local filename = mp.get_property("filename/no-ext")
-
-  if not filename then
-    return nil
-  end
-  local thin_space = string.char(0xE2, 0x80, 0x89)
-  filename = filename:gsub(thin_space, " ")
-  local media_title, season, episode = nil, nil, nil
-  if path and not utils.is_protocol(path) then
-    local title = format_filename(filename)
-    if title then
-      media_title, season, episode = title:match("^(.-)%s*[sS](%d+)[eE](%d+)")
-      if season then
-        return title_replace(media_title), season, episode
-      else
-        media_title, episode = title:match("^(.-)%s*[eE](%d+)")
-        if episode then
-          return title_replace(media_title), season, episode
-        end
-      end
-      return title_replace(title)
-    end
-
-    local directory = get_parent_directory(path)
-    if directory then
-      local dir, title = split_path(directory)
-      local title_str = title or ""
-      local lower = title_str:lower()
-      if lower:match("^%s*seasons?%s*%d+%s*$")
-        or lower:match("^%s*specials?%s*$")
-        or title_str:match("^%s*SPs?%s*$")
-        or title_str:match("^%s*O[VAD]+s?%s*$")
-        or title_str:match("^%s*第%s*%d+%s*[季部]+%s*$")
-        or title_str:match("^%s*第[一二三四五六七八九十]+[季部]+%s*$") then
-        if dir then
-          directory = dir
-          _, title = split_path(dir)
-          title_str = title or ""
-        end
-      end
-      title_str = title_str
-        :gsub(thin_space, " ")
-        :gsub("%[.-%]", "")
-        :gsub("^%s*%(%d+.?%d*.?%d*%)", "")
-        :gsub("%(%d+.?%d*.?%d*%)%s*$", "")
-        :gsub("[%._]", " ")
-        :gsub("^%s*(.-)%s*$", "%1")
-      return title_replace(title_str)
-    end
-  end
-
-  local title = mp.get_property("media-title")
-  if title then
-    title = title:gsub(thin_space, " ")
-    local ftitle = url_decode(title) or title
-    local name = ftitle:match("^(.-)%s*|%s*(.-)%s*$")
-    if name then
-      ftitle = name
-    end
-    local format_title = format_filename(ftitle)
-    if format_title then
-      media_title, season, episode = format_title:match("^(.-)%s*[sS](%d+)[eE](%d+)")
-      if season then
-        title = media_title
-      else
-        media_title, episode = format_title:match("^(.-)%s*[eE](%d+)")
-        if episode then
-          season = 1
-          title = media_title
-        else
-          title = format_title
-        end
-      end
-    end
-  end
-
-  return title_replace(title), season, episode
-end
+-- 本地手动搜索与匹配使用同一份路径解析结果。
+M.parse_local_name = require("src.filename_parser").parse
 
 function M.get_default_search_query()
-  local title = nil
-  if mp and mp.get_property then
-    local path = mp.get_property("path")
-    if path and utils.is_protocol(path) then
-      local info = M.get_current_title_info()
-      title = info and info.title or nil
-    else
-      title = select(1, parse_title())
-    end
-  end
-  if title and title ~= "" then
-    return title
-  end
-
   local path = mp.get_property("path")
-  if not path then
-    return nil
-  end
+  if not path or path == "" then return nil end
+  local info = M.get_current_title_info()
+  if info and info.title then return info.title end
+  if not utils.is_protocol(path) then return nil end
+
   local filename = path:match("([^/\\]+)$") or path
   filename = filename:match("^(.+)%.[^%.]+$") or filename
   local cleaned = filename
@@ -733,6 +508,11 @@ function M.get_current_title_info()
   end
 
   local path = mp.get_property("path")
+  if not path or path == "" then return nil end
+  if not utils.is_protocol(path) then
+    return require("src.match_identity").get_current()
+  end
+
   local candidates = {}
   local function add_candidate(value, source, decode, parser)
     if value and value ~= "" then
@@ -740,19 +520,9 @@ function M.get_current_title_info()
     end
   end
 
-  local is_network = path and utils.is_protocol(path)
   local media_title = mp.get_property("media-title")
   local filename_title = mp.get_property("filename/no-ext")
-  local path_title = nil
-  if path and path ~= "" then
-    if is_network then
-      path_title = url_tail_decode(path)
-    else
-      path_title = path:match("([^/\\]+)$") or path
-      path_title = path_title:match("^(.+)%.[^%.]+$") or path_title
-    end
-  end
-
+  local path_title = url_tail_decode(path)
   local playlist_title = nil
   if mp.get_property_native then
     local playlist_pos = mp.get_property_number("playlist-pos")
@@ -761,21 +531,14 @@ function M.get_current_title_info()
     playlist_title = item and item.title or nil
   end
 
-  if is_network then
-    add_candidate(mp.get_property("metadata/by-key/series"), "metadata-series", true)
-    add_candidate(mp.get_property("metadata/by-key/ytdl_playlist_title"), "metadata-ytdl-playlist-title", true)
-    add_candidate(mp.get_property("metadata/by-key/album"), "metadata-album", true)
-    add_candidate(mp.get_property("options/title"), "options-title", true, parse_option_title_candidate)
-    add_candidate(media_title, "media-title", true)
-    add_candidate(playlist_title, "playlist-title", false)
-    add_candidate(filename_title, "filename", false)
-    add_candidate(path_title, "url", false)
-  else
-    add_candidate(filename_title, "filename", false)
-    add_candidate(path_title, "path", false)
-    add_candidate(media_title, "media-title", true)
-    add_candidate(playlist_title, "playlist-title", false)
-  end
+  add_candidate(mp.get_property("metadata/by-key/series"), "metadata-series", true)
+  add_candidate(mp.get_property("metadata/by-key/ytdl_playlist_title"), "metadata-ytdl-playlist-title", true)
+  add_candidate(mp.get_property("metadata/by-key/album"), "metadata-album", true)
+  add_candidate(mp.get_property("options/title"), "options-title", true, parse_option_title_candidate)
+  add_candidate(media_title, "media-title", true)
+  add_candidate(playlist_title, "playlist-title", false)
+  add_candidate(filename_title, "filename", false)
+  add_candidate(path_title, "url", false)
 
   local title_info = nil
   local episode_info = nil

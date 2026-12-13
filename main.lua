@@ -195,17 +195,6 @@ reconcile_update_timer = function()
   stop_update_timer("当前模式无需进度检测")
 end
 
-local function get_current_file_path()
-  local file_path = mp.get_property("path")
-  if not file_path or file_path == "" then
-    return nil
-  end
-  if utils.is_protocol(file_path) then
-    return utils.url_decode(file_path)
-  end
-  return mp.command_native({"normalize-path", file_path})
-end
-
 local function get_current_db_path()
   local file_path = mp.get_property("path")
   if not file_path or file_path == "" then
@@ -299,22 +288,6 @@ end
 
 local function is_current_stream_mode()
   return resolve_network_mode(mp.get_property("path")) == "stream"
-end
-
-local function resolve_runtime_episode_id(bgm_id)
-  if not bgm_id then
-    return nil
-  end
-  local file_path = get_current_file_path()
-  if not file_path then
-    return nil
-  end
-  local filename = file_path:match("([^/\\]+)$") or file_path
-  local parsed = utils.extract_info_from_filename(filename)
-  if not parsed or type(parsed.episode) ~= "number" then
-    return nil
-  end
-  return tonumber(bgm_id) * 10000 + parsed.episode
 end
 
 compose_sync_message = function(collection_update_message, sync_message)
@@ -488,6 +461,10 @@ local function init(episode_id, opts)
       if err and err.error == "EpisodeNumberNotFound" then
         mp.msg.error("无法从文件名解析集数，请检查命名")
         mp.osd_message("无法从文件名解析集数，请检查命名", 3)
+        return
+      end
+      if err and err.reason == "AmbiguousEpisodeNumber" then
+        mp.osd_message("季内集数和累计集数对应不同剧集，请手动选集确认", 4)
         return
       end
       if err and err.error == "AnimeInfoError" and err.reason == "BangumiUrlMissing" then
@@ -966,20 +943,14 @@ mp.register_script_message("bgm-info-menu-event", function(payload)
       mp.osd_message("无法获取当前文件路径", 2)
       return
     end
-    local db_record = db.get({ path = file_path, cache_key = get_current_cache_key() })
+    local identity = match_identity.get_current()
+    local db_record = db.get({ path = file_path, cache_key = identity.cache_key })
     local bgm_id = (AnimeInfo and AnimeInfo.bgm_id) or (db_record and db_record.bgm_id)
     if not bgm_id then
       mp.osd_message("缺少缓存条目信息，无法刷新", 2)
       return
     end
-    local runtime_episode_id = CurrentEpisodeInfo and tonumber(CurrentEpisodeInfo.episodeId) or nil
-    if not runtime_episode_id and db_record then
-      if db_record.manual and db_record.bgm_id then
-        runtime_episode_id = resolve_runtime_episode_id(db_record.bgm_id)
-      else
-        runtime_episode_id = db_record.dandanplay_id or resolve_runtime_episode_id(db_record.bgm_id)
-      end
-    end
+    local runtime_episode_id = bangumi_service.resolve_runtime_episode_id(bgm_id, db_record, identity)
     if not runtime_episode_id then
       mp.osd_message("无法定位当前集，刷新失败", 2)
       return
@@ -1198,7 +1169,7 @@ mp.register_script_message("bgm-search-subjects", function(query)
 
   local items = {}
   for i, item in ipairs(res.body.data or {}) do
-    local title = (item.name_cn and item.name_cn ~= "" and item.name_cn) or item.name or ("#" .. tostring(item.id))
+    local title = manual_binding.subject_label(item)
     items[i] = {
       title = title,
       hint = "#" .. tostring(item.id),
@@ -1391,8 +1362,9 @@ mp.register_script_message("manual-match", function()
     end
     local items = {}
     for i, item in ipairs(data) do
-      local title = item.name_cn or item.name or ("#" .. tostring(item.id))
-      items[i] = string.format("%d. %s\t[#%s]", i, title, tostring(item.id))
+      local title = manual_binding.subject_label(item)
+      local id = "#" .. tostring(item.id)
+      items[i] = string.format("%d. %s", i, title) .. (title == id and "" or "\t[" .. id .. "]")
     end
     input.terminate()
     input.select {
@@ -1404,8 +1376,7 @@ mp.register_script_message("manual-match", function()
           return
         end
         local selected = data[idx]
-        local title = (selected.name_cn and selected.name_cn ~= "" and selected.name_cn) or selected.name
-        open_bgm_episode_selection(selected.id, title)
+        open_bgm_episode_selection(selected.id, manual_binding.subject_label(selected))
       end,
     }
   end

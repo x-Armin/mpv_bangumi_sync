@@ -173,6 +173,60 @@ function M.format_json(data)
   return "{}"
 end
 
+local UTF8_PATTERN = "[\1-\127\194-\244][\128-\191]*"
+local CHINESE_NUM_MAP = {
+  ["零"] = 0, ["一"] = 1, ["二"] = 2, ["三"] = 3, ["四"] = 4,
+  ["五"] = 5, ["六"] = 6, ["七"] = 7, ["八"] = 8, ["九"] = 9,
+  ["十"] = 10, ["百"] = 100, ["千"] = 1000, ["万"] = 10000,
+}
+function M.is_chinese_number_text(value)
+  if not value or value == "" then
+    return false
+  end
+  for uchar in tostring(value):gmatch(UTF8_PATTERN) do
+    if not CHINESE_NUM_MAP[uchar] then
+      return false
+    end
+  end
+  return true
+end
+
+function M.chinese_to_number(cn)
+  local total = 0
+  local num = 0
+  local unit = 1
+
+  local chars = {}
+  for uchar in cn:gmatch(UTF8_PATTERN) do
+    table.insert(chars, 1, uchar)
+  end
+
+  for _, char in ipairs(chars) do
+    local val = CHINESE_NUM_MAP[char]
+    if val then
+      if val >= 10 then
+        if num == 0 then
+          num = 1
+        end
+        unit = val
+      else
+        total = total + val * unit
+        unit = 1
+        num = 0
+      end
+    end
+  end
+
+  if unit > 1 then
+    total = total + num * unit
+  end
+
+  if total > 0 then
+    return total
+  end
+  return num
+end
+
 -- 字符串trim函数
 local function trim(s)
   return s:match("^%s*(.-)%s*$")
@@ -233,7 +287,7 @@ local function normalize_episode_number(ep_text, allow_large)
   return ep
 end
 
-local function is_noise_token(token)
+function M.is_noise_token(token)
   if not token or token == "" then
     return true
   end
@@ -308,7 +362,7 @@ local function segment_is_noise(segment)
     return true
   end
   for _, token in ipairs(tokens) do
-    if not is_noise_token(token) then
+    if not M.is_noise_token(token) then
       return false
     end
   end
@@ -465,7 +519,7 @@ function M.extract_info_from_filename(filename)
   for _, part in ipairs(title_parts) do
     local trimmed = trim(part)
     if part ~= "-" and trimmed ~= "" then
-      if not is_noise_token(trimmed) then
+      if not M.is_noise_token(trimmed) then
         table.insert(cleaned_parts, trimmed)
       end
     end
