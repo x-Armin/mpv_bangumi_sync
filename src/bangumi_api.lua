@@ -1,3 +1,4 @@
+local task = require "src.core.task"
 local http = require "src.http"
 local mp_utils = require "mp.utils"
 local paths = require "src.paths"
@@ -5,15 +6,6 @@ local json_store = require "src.core.json_store"
 local config = require "src.config"
 
 local M = {}
-
--- 辅助：安全序列化任意值为 JSON 字符串用于日志
-local function dump_for_log(v)
-  if not v then return "nil" end
-  if type(v) ~= "table" then return tostring(v) end
-  local ok, s = pcall(function() return mp_utils.format_json(v) end)
-  if ok and s then return s end
-  return tostring(v)
-end
 
 local DEFAULT_API_URL = "https://api.bgm.tv"
 local API_ERROR_MESSAGE = "Bangumi API 请求失败，请检查 Bangumi 状态或 bangumi_api 配置"
@@ -35,20 +27,21 @@ local function warn_api_error(res)
 end
 
 -- 获取用户名（延迟初始化）
-local username = nil
+local username, username_token
 local function get_username()
-  if username then
+  if username and username_token == config.config.access_token then
     return username
   end
   
   local username_data = json_store.read(USERNAME_FILE) or {}
   
   local access_token = config.config.access_token
-  if not access_token then
+  if not access_token or access_token == "" then
     mp.msg.error("BGM_ACCESS_TOKEN not found")
     return nil
   end
   
+  username_token, username = access_token, nil
   if username_data[access_token] then
     username = username_data[access_token]
     return username
@@ -62,7 +55,7 @@ local function get_username()
   end
   
   local fetched_username = res.body and res.body.username
-  if fetched_username then
+  if fetched_username and config.config.access_token == access_token then
     username = fetched_username
     username_data[access_token] = username
     json_store.write(USERNAME_FILE, username_data)
@@ -81,108 +74,26 @@ local function get_headers()
   }
 end
 
-local function get_proxy()
-  return config.config.bgm_proxy
-end
-
-local function get_request_options(extra)
-  local proxy = get_proxy()
-  local opts = {
+local function request(method, uri, data, opts)
+  local proxy = config.config.bgm_proxy
+  local res = http.request(get_api_url() .. uri, {
+    method = method,
     headers = get_headers(),
     proxy = proxy,
-    skip_cert_verify = proxy
-      and proxy ~= ""
-      and config.config.bgm_proxy_skip_cert_verify == true,
-  }
-  for key, value in pairs(extra or {}) do
-    opts[key] = value
-  end
-  return opts
-end
-
--- GET请求
-function M.get(uri, params)
-  local url = get_api_url() .. uri
-  local res = http.get(url, get_request_options({
-    params = params,
-  }))
-  
-  if not res then
-    warn_api_error(res)
-    return {status_code = 500, body = {}}
-  end
-
+    skip_cert_verify = proxy and proxy ~= "" and config.config.bgm_proxy_skip_cert_verify == true,
+    params = method == "GET" and data or nil,
+    data = method ~= "GET" and data or nil,
+    detach = opts and opts.detach,
+  })
   warn_api_error(res)
-  res.status_code = res.status_code or 200
   return res
 end
 
--- POST请求
-function M.post(uri, data)
-  local url = get_api_url() .. uri
-  local res = http.post(url, get_request_options({
-    data = data,
-  }))
-  
-  if not res then
-    warn_api_error(res)
-    return {status_code = 500, body = {}}
-  end
-
-  warn_api_error(res)
-  res.status_code = res.status_code or 200
-  return res
-end
-
--- PUT请求
-function M.put(uri, data)
-  local url = get_api_url() .. uri
-  local res = http.put(url, get_request_options({
-    data = data,
-  }))
-  
-  if not res then
-    warn_api_error(res)
-    return {status_code = 500, body = {}}
-  end
-
-  warn_api_error(res)
-  res.status_code = res.status_code or 200
-  return res
-end
-
--- PATCH请求
-function M.patch(uri, data, opts)
-  local url = get_api_url() .. uri
-  local res = http.patch(url, get_request_options({
-    data = data,
-    detach = opts and opts.detach or false,
-  }))
-
-  if not res then
-    warn_api_error(res)
-    return {status_code = 500, body = {}}
-  end
-
-  warn_api_error(res)
-  res.status_code = res.status_code or 200
-  return res
-end
-
--- DELETE请求
-function M.delete(uri)
-  local url = get_api_url() .. uri
-  local res = http.delete(url, get_request_options())
-
-  if not res then
-    warn_api_error(res)
-    return {status_code = 500, body = {}}
-  end
-
-  warn_api_error(res)
-  res.status_code = res.status_code or 200
-  return res
-end
+function M.get(uri, params) return request("GET", uri, params) end
+function M.post(uri, data) return request("POST", uri, data) end
+function M.put(uri, data) return request("PUT", uri, data) end
+function M.patch(uri, data, opts) return request("PATCH", uri, data, opts) end
+function M.delete(uri) return request("DELETE", uri) end
 
 -- 获取用户收藏
 function M.get_user_collection(subject_id)
@@ -251,48 +162,12 @@ end
 
 -- 缓存缺失时异步补齐列表，与当前匹配缓存保持相同的数据范围。
 function M.get_user_episodes_async(subject_id, callback, opts)
-  local items, offset = {}, 0
-  local cancelled, request_id = false, nil
-  local fetch_page
-  local function receive_page(res)
-    if cancelled then return end
-    local body = res and res.body
-    if not res or tonumber(res.status_code) ~= 200
-      or type(body) ~= "table" or type(body.data) ~= "table" then
-      callback(nil)
-      return
+  return task.run(function()
+    local res = M.get_user_episodes(subject_id, opts)
+    if res.status_code == 200 and type(res.body.data) == "table" then
+      return res.body
     end
-    for _, item in ipairs(body.data) do
-      items[#items + 1] = item
-    end
-    offset = offset + #body.data
-    local total = tonumber(body.total)
-    if total and offset >= total then
-      callback({data = items, total = offset})
-      return
-    end
-    if #body.data == 0 then
-      -- 不将中途缺页误显示成完整列表。
-      callback(not total and {data = items, total = offset} or nil)
-      return
-    end
-    fetch_page()
-  end
-  fetch_page = function()
-    local params = {offset = offset, limit = 1000}
-    if not (opts and opts.all_types) then
-      params.episode_type = 0
-    end
-    request_id = http.get(
-      get_api_url() .. string.format("/v0/users/-/collections/%d/episodes", subject_id),
-      get_request_options({params = params, callback = receive_page, timeout = 30})
-    )
-  end
-  fetch_page()
-  return function()
-    cancelled = true
-    if request_id then mp.abort_async_command(request_id) end
-  end
+  end, {resp = callback, err = function() callback(nil) end})
 end
 
 -- 获取剧集状态

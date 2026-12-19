@@ -25,86 +25,17 @@ function M.file_exists(filename)
   return file_info and file_info.is_file
 end
 
--- 对mpv subprocess 命令的封装
----@param args table
-function M.subprocess_wrapper(args)
-  ---检查并返回subprocess的stdout结果(必须为json)
-  ---@param result any
-  -- ---@return table?
-  local check_result = function(result)
-    if result.status ~= 0 then
-      mp.msg.error("subprocess 执行失败: status=" .. result.status)
-      return nil
-    end
-
-    if not result.stdout or result.stdout == "" then
-      mp.msg.verbose "stdout为空"
-      return {}
-    end
-
-    local json_result = mp_utils.parse_json(result.stdout)
-    if not json_result then
-      mp.msg.error("解析JSON失败: " .. result.stdout)
-      return nil
-    end
-
-    return json_result
+function M.open_url(url)
+  local platform = mp.get_property_native("platform")
+  local args
+  if platform == "windows" then
+    args = {"cmd", "/c", "start", "", url}
+  elseif platform == "darwin" then
+    args = {"open", url}
+  else
+    args = {"xdg-open", url}
   end
-
-  local function async(cb)
-    cb = cb or {}
-    cb.resp = cb.resp or function(_) end
-    cb.err = cb.err or function() end
-
-    mp.command_native_async({
-      name = "subprocess",
-      args = args,
-      playback_only = false,
-      capture_stdout = true,
-      capture_stderr = true,
-    }, function(success, result, error)
-      if not success or not result or result.status ~= 0 then
-        local exit_code = (result and result.status or "unknown")
-        local message = error
-          or (result and result.stdout .. result.stderr)
-          or ""
-        mp.msg.error(
-          "Calling failed. Exit code: " .. exit_code .. " Error: " .. message
-        )
-        cb.err()
-        return
-      end
-      local json_result = check_result(result)
-      cb.resp(json_result)
-    end)
-  end
-
-  return {
-    execute = function()
-      local result = mp.command_native {
-        name = "subprocess",
-        args = args,
-        playback_only = false,
-        capture_stdout = true,
-        capture_stderr = true,
-      }
-      return check_result(result)
-    end,
-    async = async,
-  }
-end
-
-function M.subprocess_err()
-  return {
-    execute = function()
-      return nil
-    end,
-    async = function(cb)
-      if cb and cb.err then
-        cb.err()
-      end
-    end,
-  }
+  mp.command_native_async({name = "subprocess", args = args, playback_only = false})
 end
 
 function M.is_protocol(path)

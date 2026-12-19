@@ -1,3 +1,4 @@
+local task = require "src.core.task"
 local mp_utils = require "mp.utils"
 local md5 = require "src.md5"
 
@@ -8,37 +9,32 @@ local HASH_CHUNK_SIZE = 64 * 1024
 local HASH_RANGE = "0-" .. tostring(HASH_LIMIT - 1)
 local HTTP_CODE_MARKER = "__MPV_BGM_HTTP_CODE__:"
 
-local function calculate_md5_from_chunks(read_chunk)
+local function calculate_md5_from_chunks(read_chunk, on_cancel)
   if type(md5) ~= "table" or not md5.new then
     mp.msg.error("MD5 module is not available")
     return ""
   end
 
-  local ok, hash = pcall(function()
-    local ctx = md5.new()
-    local remaining = HASH_LIMIT
-
-    while remaining > 0 do
-      local read_size = math.min(HASH_CHUNK_SIZE, remaining)
-      local chunk = read_chunk(read_size)
-      if not chunk or chunk == "" then
-        break
-      end
-
-      ctx:update(chunk)
-      remaining = remaining - #chunk
+  local ctx = md5.new()
+  local remaining = HASH_LIMIT
+  local deadline = mp.get_time() + 0.008
+  while remaining > 0 do
+    local chunk = read_chunk(math.min(HASH_CHUNK_SIZE, remaining))
+    if not chunk or chunk == "" then break end
+    local ok, err = pcall(ctx.update, ctx, chunk)
+    if not ok then
+      mp.msg.error("Failed to calculate file hash: " .. tostring(err))
+      return ""
     end
-
-    return ctx:finish():upper()
-  end)
-
-  if ok and hash and #hash == 32 then
-    mp.msg.info("MD5 hash calculated: " .. hash)
-    return hash
+    remaining = remaining - #chunk
+    if remaining > 0 and mp.get_time() >= deadline then
+      task.pause(on_cancel)
+      deadline = mp.get_time() + 0.008
+    end
   end
-
-  mp.msg.error("Failed to calculate file hash: " .. tostring(hash))
-  return ""
+  local hash = ctx:finish():upper()
+  mp.msg.info("MD5 hash calculated: " .. hash)
+  return hash
 end
 
 local function url_decode(str)
@@ -55,7 +51,7 @@ local function strip_extension(filename)
   return (filename and filename:match("^(.+)%.[^%.]+$")) or filename
 end
 
-local function get_url_filename(url)
+function M.get_url_filename(url)
   if not url or url == "" then
     return nil
   end
@@ -76,13 +72,14 @@ local function get_current_resolution()
 end
 
 local function fetch_url_hash_range(url)
-  local result = mp.command_native({
+  local result = task.command({
     name = "subprocess",
     args = {
       "curl",
       "-L",
       "-s",
       "-S",
+      "--max-time", "30",
       "--range",
       HASH_RANGE,
       "--max-filesize",
@@ -126,7 +123,7 @@ function M.get_hash(video_path)
 
   local hash = calculate_md5_from_chunks(function(read_size)
     return file:read(read_size)
-  end)
+  end, function() file:close() end)
   file:close()
   return hash
 end
@@ -150,9 +147,9 @@ function M.get_hash_from_url(url)
 end
 
 function M.get_url_content_length(url)
-  local result = mp.command_native({
+  local result = task.command({
     name = "subprocess",
-    args = {"curl", "-L", "-s", "-S", "-I", tostring(url)},
+    args = {"curl", "-L", "-s", "-S", "-I", "--max-time", "30", tostring(url)},
     playback_only = false,
     capture_stdout = true,
     capture_stderr = true,
@@ -216,7 +213,7 @@ function M.get_info(video_path)
 end
 
 function M.get_url_info(url)
-  local filename = get_url_filename(url)
+  local filename = M.get_url_filename(url)
   return M.build_info({
     hash = M.get_hash_from_url(url),
     duration = mp.get_property_number("duration") or 0,
@@ -228,7 +225,7 @@ end
 
 -- 使用ffprobe获取时长
 function M.get_duration_ffprobe(video_path)
-  local result = mp.command_native({
+  local result = task.command({
     name = "subprocess",
     args = {"ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", video_path},
     playback_only = false,
@@ -247,7 +244,7 @@ end
 
 -- 使用ffprobe获取分辨率
 function M.get_resolution_ffprobe(video_path)
-  local result = mp.command_native({
+  local result = task.command({
     name = "subprocess",
     args = {"ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", video_path},
     playback_only = false,

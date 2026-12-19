@@ -98,44 +98,23 @@ local function generate_signature(timestamp, path)
 end
 
 -- POST请求
-function M.post(uri, data, timestamp)
+local function request(method, uri, data, timestamp)
   timestamp = timestamp or os.time()
-  local path = "/api/v2/" .. uri
-  local sig = generate_signature(timestamp, path)
-  
-  local headers = {
-    ["Accept"] = "application/json",
-    ["X-AppId"] = decode_hex(appid_enc, SEED),
-    ["X-signature"] = sig,
-    ["X-Timestamp"] = tostring(timestamp),
-  }
-  
-  local url = BASE_API .. uri
-  return http.post(url, {
-    headers = headers,
-    data = data,
+  return http.request(BASE_API .. uri, {
+    method = method,
+    headers = {
+      ["Accept"] = "application/json",
+      ["X-AppId"] = decode_hex(appid_enc, SEED),
+      ["X-signature"] = generate_signature(timestamp, "/api/v2/" .. uri),
+      ["X-Timestamp"] = tostring(timestamp),
+    },
+    params = method == "GET" and data or nil,
+    data = method == "POST" and data or nil,
   })
 end
 
--- GET请求
-function M.get(uri, params)
-  local timestamp = os.time()
-  local path = "/api/v2/" .. uri
-  local sig = generate_signature(timestamp, path)
-  
-  local headers = {
-    ["Accept"] = "application/json",
-    ["X-AppId"] = decode_hex(appid_enc, SEED),
-    ["X-signature"] = sig,
-    ["X-Timestamp"] = tostring(timestamp),
-  }
-  
-  local url = BASE_API .. uri
-  return http.get(url, {
-    headers = headers,
-    params = params,
-  })
-end
+function M.post(uri, data, timestamp) return request("POST", uri, data, timestamp) end
+function M.get(uri, params) return request("GET", uri, params) end
 
 -- 匹配视频
 function M.match(video_info)
@@ -150,7 +129,7 @@ function M.match(video_info)
   mp.msg.verbose("Match info: " .. video_info.filename .. " " .. video_info.hash) 
   local res = M.post("match", data)
   
-  if not res or not res.body or not res.body.success then
+  if res.status_code ~= 200 or not res.body.success then
     mp.msg.verbose("Match failed or no success flag")
     return {}
   end
@@ -161,7 +140,7 @@ end
 -- 获取anime信息
 function M.get_anime_info(anime_id)
   local res = M.get("bangumi/" .. tostring(anime_id))
-  if not res or not res.body or not res.body.success then
+  if res.status_code ~= 200 or not res.body.success then
     mp.msg.error("Failed to get anime info: " .. (res.body and res.body.errorMessage or "unknown"))
     return nil
   end
@@ -177,11 +156,8 @@ function M.search_anime(keyword, type_)
   end
   
   local res = M.get("search/anime", params)
-  if not res or not res.body then
-    return {}
-  end
-  
-  return res.body.animes or {}
+  if res.status_code ~= 200 or type(res.body.animes) ~= "table" then return nil end
+  return res.body.animes
 end
 
 return M

@@ -1,7 +1,8 @@
+local task = require "src.core.task"
 local utils = require "src.utils"
 local db = require "src.db"
 local bangumi_api = require "src.bangumi_api"
-local sync_context = require "src.services.sync_context"
+local episode_cache = require "src.services.episode_cache"
 local config = require "src.config"
 local storage_gate = require "src.core.storage_gate"
 local match_identity = require "src.match_identity"
@@ -181,51 +182,44 @@ local function queue_pending_episode(storage_config, subject_id, episode_id, opt
   }
 end
 
+local function flush_subject(storage_key, subject_id, set, opts)
+  local ids = {}
+  for episode_id in pairs(set) do ids[#ids + 1] = episode_id end
+  if #ids == 0 then return nil end
+  table.sort(ids)
+  -- 自动完结需要确认批次提交成功，不能把启动子进程当成已同步。
+  local detach = opts.detach == true and not is_auto_complete_enabled()
+  local res = bangumi_api.update_episodes_status(subject_id, ids, 2, {detach = detach})
+  local detached = res and res.detached == true
+  if not detached and not response_succeeded(res) then
+    mp.msg.error("Batch update episode status failed:", storage_key, subject_id)
+    return nil
+  end
+
+  local same = tonumber(opts.subject_id) == tonumber(subject_id)
+  local completed = not detached and maybe_complete_subject(subject_id, ids,
+    same and opts.collection_status or nil, same and opts.subject_eps or nil)
+  return {
+    storage_key = storage_key, subject_id = subject_id, count = #ids,
+    collection_completed = completed == true,
+  }
+end
+
 function M.flush_pending(opts)
   opts = opts or {}
-  if not is_auto_mark_enabled(opts) and opts.force ~= true then
-    return {}
-  end
+  if not is_auto_mark_enabled(opts) and opts.force ~= true then return {} end
 
   local results = {}
   for storage_key, subjects in pairs(pending_episode_ids) do
     if not opts.storage_key or opts.storage_key == storage_key then
       for subject_id, set in pairs(subjects) do
         if not opts.subject_id or tonumber(opts.subject_id) == tonumber(subject_id) then
-          local ids = {}
-          for episode_id in pairs(set) do
-            ids[#ids + 1] = episode_id
-          end
-          if #ids > 0 then
-            table.sort(ids)
-            local request_opts = {}
-            for key, value in pairs(opts) do request_opts[key] = value end
-            -- 开启自动完结时必须等待提交结果，退出时也不能将启动请求视为成功。
-            if is_auto_complete_enabled() then request_opts.detach = false end
-            local res = bangumi_api.update_episodes_status(subject_id, ids, 2, request_opts)
-            local detached_ok = res and res.detached == true
-            if not detached_ok and not response_succeeded(res) then
-              mp.msg.error("Batch update episode status failed:", storage_key, subject_id)
-            else
-              local collection_status = nil
-              local subject_eps = nil
-              if tonumber(opts.subject_id) == tonumber(subject_id) then
-                collection_status = opts.collection_status
-                subject_eps = opts.subject_eps
-              end
-              local completed = not detached_ok and maybe_complete_subject(subject_id, ids, collection_status, subject_eps)
-              results[#results + 1] = {
-                storage_key = storage_key, subject_id = subject_id, count = #ids,
-                collection_completed = completed == true,
-              }
-              subjects[subject_id] = nil
-            end
-          end
+          local result = flush_subject(storage_key, subject_id, set, opts)
+          if result then results[#results + 1] = result end
+          if result or not next(set) then subjects[subject_id] = nil end
         end
       end
-      if not next(subjects) then
-        pending_episode_ids[storage_key] = nil
-      end
+      if not next(subjects) then pending_episode_ids[storage_key] = nil end
     end
   end
   return results
@@ -244,8 +238,6 @@ end
 
 -- 详情面板和刷新共用播放时的单集 ID，缺失时再从缓存或已解析的集数恢复。
 function M.resolve_runtime_episode_id(bgm_id, record, identity)
-  local current_id = CurrentEpisodeInfo and tonumber(CurrentEpisodeInfo.episodeId)
-  if current_id then return current_id end
   if record and not record.manual_bgm and record.dandanplay_id then
     return record.dandanplay_id
   end
@@ -254,200 +246,64 @@ function M.resolve_runtime_episode_id(bgm_id, record, identity)
   end
 end
 
-local function get_user_episodes_cached(episode_id, bgm_id, opts)
-  if sync_context and sync_context.get_user_episodes_cached then
-    return sync_context.get_user_episodes_cached(episode_id, bgm_id, opts)
-  end
-  return nil
-end
-
-function M.mark_bangumi_collection_watching(anime_info)
-  local info = anime_info or AnimeInfo
-  if not info or not info.bgm_id then
-    mp.msg.error("未匹配到Bangumi ID，更新条目失败")
-    return utils.subprocess_err()
-  end
-  
-  local subject_id = info.bgm_id
+-- 只在确认未收藏或处于想看、搁置、抛弃时更新收藏，网络失败不能视作未收藏。
+local function prepare_update(subject_id, status)
   local res = bangumi_api.get_user_collection(subject_id)
-  
-  if not res or not res.body then
-    mp.msg.error("获取用户收藏失败")
-    return utils.subprocess_err()
+  local missing = res and res.status_code == 404
+  if not missing and (not response_succeeded(res) or type(res.body) ~= "table" or not tonumber(res.body.type)) then
+    mp.msg.error("收藏状态检测失败，停止更新单集状态")
+    return nil
   end
-  
-  local status = res.body.type
-  local collection_status = response_succeeded(res) and tonumber(status) or nil
-  local subject_eps = nil
-  if response_succeeded(res) then subject_eps = get_subject_eps(res.body.subject) end
-  local update_message = nil
-  mp.msg.info("获取用户收藏状态:" .. res.status_code)
-  if not status then
-    -- 404，未收藏
-    if res.status_code == 404 then
-      local update_res = bangumi_api.update_user_collection(subject_id, 3)
-      if not response_succeeded(update_res) then
-        mp.msg.error("更新用户收藏失败")
-        return utils.subprocess_err()
-      end
-      collection_status = 3
-      update_message = "条目状态更新：未看 -> 在看"
-    end
-  else
-    -- 已收藏，检查状态
-    local status_map = {"想看", nil, nil, "搁置", "抛弃"}
-    local update_from = status_map[status]
-    if update_from then
-      local update_res = bangumi_api.update_user_collection(subject_id, 3)
-      if not response_succeeded(update_res) then
-        mp.msg.error("更新用户收藏失败")
-        return utils.subprocess_err()
-      end
-      collection_status = 3
-      update_message = "条目状态更新：" .. update_from .. " -> 在看"
-    end
-  end
-  
-  return {
-    execute = function()
-      return {update_message = update_message, collection_status = collection_status, subject_eps = subject_eps}
-    end,
-    async = function(cb)
-      if cb and cb.resp then
-        cb.resp({update_message = update_message, collection_status = collection_status, subject_eps = subject_eps})
-      end
-    end,
+  if status == 0 then return {uncollected = missing} end
+
+  local current = not missing and tonumber(res.body.type) or nil
+  local result = {
+    collection_status = current,
+    subject_eps = not missing and get_subject_eps(res.body.subject) or nil,
   }
-end
-
--- 获取剧集列表
-function M.prepare_episode_status_update(opts)
-  opts = opts or {}
-  local subject_id = tonumber(opts.subject_id or (opts.anime_info and opts.anime_info.bgm_id))
-  local status = tonumber(opts.status) or 2
-  if not subject_id then
-    mp.msg.error("缺少Bangumi条目ID，无法准备更新单集状态")
-    return utils.subprocess_err()
-  end
-
-  local result = {}
-  if status == 2 then
-    local collection_resp = M.mark_bangumi_collection_watching({bgm_id = subject_id}).execute()
-    if not collection_resp or collection_resp.error then
-      mp.msg.error("收藏状态检测失败，停止更新单集状态")
-      return utils.subprocess_err()
+  local labels = {[1] = "想看", [4] = "搁置", [5] = "抛弃"}
+  local previous = missing and "未看" or labels[current]
+  if previous then
+    if not response_succeeded(bangumi_api.update_user_collection(subject_id, 3)) then
+      mp.msg.error("更新用户收藏失败")
+      return nil
     end
-    result.collection_update_message = collection_resp.update_message
-    result.collection_updated = collection_resp.update_message ~= nil
-    result.collection_status = collection_resp.collection_status
-    result.subject_eps = collection_resp.subject_eps
-  elseif status == 0 then
-    local collection_check = bangumi_api.get_user_collection(subject_id)
-    if collection_check and tonumber(collection_check.status_code or 0) == 404 then
-      result.uncollected = true
-    elseif not collection_check or tonumber(collection_check.status_code or 0) >= 400 then
-      mp.msg.error("收藏状态检测失败，停止更新单集状态")
-      return utils.subprocess_err()
-    end
+    result.collection_status = 3
+    result.collection_update_message = "条目状态更新：" .. previous .. " -> 在看"
   end
-
-  return {
-    execute = function()
-      return result
-    end,
-    async = function(cb)
-      if cb and cb.resp then
-        cb.resp(result)
-      end
-    end,
-  }
+  return result
 end
 
 function M.fetch_episodes(opts, anime_info)
-  local force_refresh = opts == true or (type(opts) == "table" and opts.force_refresh)
-  local info = anime_info or AnimeInfo
-  if not info or not info.bgm_id then
-    mp.msg.error("未匹配到Bangumi ID，更新剧集失败")
-    return utils.subprocess_err()
-  end
-  local file_path = get_current_file_path()
-  local identity = match_identity.get_current()
-  local db_record = file_path and db.get({path = file_path, cache_key = identity.cache_key}) or nil
-  local runtime_episode_id = M.resolve_runtime_episode_id(info.bgm_id, db_record, identity)
-
-  if not runtime_episode_id then
-    mp.msg.error("无法定位当前集，刷新剧集失败")
-    return utils.subprocess_err()
-  end
-
-  local episodes = get_user_episodes_cached(
-    runtime_episode_id,
-    info.bgm_id,
-    {force_refresh = force_refresh}
-  )
-  if not episodes then
-    mp.msg.error("获取剧集列表失败")
-    return utils.subprocess_err()
-  end
-
-  return {
-    execute = function()
-      return {success = true}
-    end,
-    async = function(cb)
-      if cb and cb.resp then
-        cb.resp({success = true})
-      end
-    end,
-  }
+  return task.operation(function()
+    if not anime_info or not anime_info.bgm_id then return nil end
+    local file_path = get_current_file_path()
+    local identity = match_identity.get_current()
+    local record = file_path and db.get({path = file_path, cache_key = identity.cache_key})
+    local id = M.resolve_runtime_episode_id(anime_info.bgm_id, record, identity)
+    if not id then return nil end
+    local episodes = episode_cache.load(id, anime_info.bgm_id, {
+      force_refresh = opts == true or (type(opts) == "table" and opts.force_refresh),
+    })
+    if episodes then return {success = true, episodes = episodes} end
+  end)
 end
 
--- 更新剧集状态
-function M.update_episode(opts)
-  opts = opts or {}
+local function update_episode(opts)
   local batch = opts.batch == true
   local status = tonumber(opts.status) or 2
-  if batch and not is_auto_mark_enabled(opts) then
-    return {
-      execute = function()
-        return {disabled = true, skipped = true}
-      end,
-      async = function(cb)
-        if cb and cb.resp then
-          cb.resp({disabled = true, skipped = true})
-        end
-      end,
-    }
-  end
+  if batch and not is_auto_mark_enabled(opts) then return {disabled = true, skipped = true} end
 
   local subject_id = tonumber(opts.subject_id or (opts.anime_info and opts.anime_info.bgm_id))
   local episode_id = tonumber(opts.episode_id)
   local storage_config = resolve_storage_config(opts)
   if not subject_id or not episode_id then
     mp.msg.error("缺少Bangumi条目或剧集ID，更新剧集失败")
-    return utils.subprocess_err()
+    return nil
   end
 
-  local collection_resp = M.prepare_episode_status_update({
-    subject_id = subject_id,
-    status = status,
-  }).execute()
-  if not collection_resp then
-    return utils.subprocess_err()
-  end
-  if collection_resp.uncollected then
-    local result = {success = false, uncollected = true}
-    return {
-      execute = function()
-        return result
-      end,
-      async = function(cb)
-        if cb and cb.resp then
-          cb.resp(result)
-        end
-      end,
-    }
-  end
+  local collection_resp = prepare_update(subject_id, status)
+  if not collection_resp or collection_resp.uncollected then return collection_resp end
 
   local queue_result = nil
   if batch and status == 2 then
@@ -458,7 +314,12 @@ function M.update_episode(opts)
     local update_res = bangumi_api.update_episode_status(episode_id, status)
     if not response_succeeded(update_res) then
       mp.msg.error("更新剧集状态失败: " .. tostring(episode_id))
-      return utils.subprocess_err()
+      return nil
+    end
+    -- 已手动指定状态的集数不能再由旧批次覆盖。
+    for _, subjects in pairs(pending_episode_ids) do
+      local pending = subjects[subject_id]
+      if pending then pending[episode_id] = nil end
     end
     queue_result = {
       queued = false,
@@ -470,7 +331,7 @@ function M.update_episode(opts)
     }
   end
 
-  local result = {
+  return {
     success = true,
     deferred = queue_result.deferred == true,
     flushed = queue_result.flushed == true,
@@ -481,36 +342,12 @@ function M.update_episode(opts)
     collection_completed = queue_result.collection_completed == true,
     collection_update_message = queue_result.collection_completed and "条目状态更新：看过"
       or collection_resp.collection_update_message,
-    collection_updated = queue_result.collection_completed == true or collection_resp.collection_updated == true,
-  }
-
-  return {
-    execute = function()
-      return result
-    end,
-    async = function(cb)
-      if cb and cb.resp then
-        cb.resp(result)
-      end
-    end,
+    collection_updated = queue_result.collection_completed == true or collection_resp.collection_update_message ~= nil,
   }
 end
 
--- 打开URL
-function M.open_url(url)
-  local platform = mp.get_property_native("platform")
-  local cmd
-  if platform == "windows" then
-    cmd = {"cmd", "/c", "start", "", url}
-  elseif platform == "darwin" then
-    cmd = {"open", url}
-  else
-    cmd = {"xdg-open", url}
-  end
-
-  return utils.subprocess_wrapper(cmd)
+function M.update_episode(opts)
+  return task.operation(function() return update_episode(opts or {}) end)
 end
-
--- 搜索番剧
 
 return M

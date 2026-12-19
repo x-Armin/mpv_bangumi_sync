@@ -98,12 +98,12 @@ function M.open_manual_match_source_menu()
   M.open_uosc_menu(menu_props)
 end
 
-function M.open_match_menu(matches)
+function M.open_match_menu(matches, generation)
   local items = {}
   for i, match in ipairs(matches or {}) do
     items[i] = {
       title = string.format("%d. %s - %s", i, match.animeTitle, match.episodeTitle),
-      value = { "script-message-to", mp.get_script_name(), "bgm-select-match", match.episodeId },
+      value = { "script-message-to", mp.get_script_name(), "bgm-select-match", match.episodeId, tostring(generation) },
       keep_open = false,
       selectable = true,
     }
@@ -176,7 +176,7 @@ local function build_info_menu_props(state)
   local NetworkModeIcon = "sync_alt"
   local AutoMarkText = state.AutoMarkText or "开启"
   local AutoMarkIcon = (AutoMarkText == "开启") and "toggle_on" or "toggle_off"
-  local episode_title = non_empty(CurrentEpisodeInfo and CurrentEpisodeInfo.episodeTitle) or "未获取"
+  local episode_title = state.MatchMessage or non_empty(CurrentEpisodeInfo and CurrentEpisodeInfo.episodeTitle) or "未获取"
   local episode_ep = CurrentEpisodeInfo and CurrentEpisodeInfo.episodeEp
   if type(episode_ep) == "number" and episode_ep > 0 then
     episode_title = string.format("第%s话  %s", tostring(episode_ep), episode_title)
@@ -352,6 +352,7 @@ local function build_plain_info_text(state)
   if state.NotInStorage then
     return "视频不在工作目录"
   end
+  if state.MatchMessage then return state.MatchMessage end
   local current_episode_info = state.CurrentEpisodeInfo or {}
   local title = non_empty(current_episode_info.animeTitle) or "未获取"
   local episode_title = non_empty(current_episode_info.episodeTitle)
@@ -411,8 +412,18 @@ function M.open_info_menu(state)
   M.open_uosc_menu(build_info_menu_props(state))
 end
 
+function M.close_info_menu()
+  M.clear_episode_list()
+  if PlainInfoVisible then close_plain_info_text() end
+  mp.commandv("script-message-to", "uosc", "close-menu", "menu_bgm_info")
+end
+
 function M.update_info_menu(state)
   if not state.UoscAvailable then
+    if PlainInfoVisible then
+      close_plain_info_text()
+      toggle_plain_info_text(state)
+    end
     return
   end
   if state.NotInStorage then

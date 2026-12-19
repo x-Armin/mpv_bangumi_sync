@@ -1,10 +1,10 @@
+local task = require "src.core.task"
 local utils = require "src.utils"
 local mp_utils = require "mp.utils"
 local db = require "src.db"
 local bangumi_api = require "src.bangumi_api"
 local dandanplay_api = require "src.dandanplay_api"
 local video_info = require "src.video_info"
-local config = require "src.config"
 local json_store = require "src.core.json_store"
 local storage_gate = require "src.core.storage_gate"
 local episode_matcher = require "src.episode_matcher"
@@ -14,7 +14,7 @@ local match_identity = require "src.match_identity"
 local M = {}
 
 local INFO_CACHE_MAX_AGE = 3600 * 24
-local EPISODES_CACHE_MAX_AGE = 3600 * 4
+local get_user_episodes_cached = require("src.services.episode_cache").load
 
 local function first_non_empty(...)
   for i = 1, select("#", ...) do
@@ -106,60 +106,6 @@ local function get_anime_info_cached(episode_id, anime_id, opts)
   return nil
 end
 
-local function get_user_episodes_cached(episode_id, bgm_id, opts)
-  if not bgm_id then
-    return nil
-  end
-  local function with_collection_status(episodes)
-    if not episodes then
-      return nil
-    end
-    local collection = bangumi_api.get_user_collection(bgm_id)
-    if collection and tonumber(collection.status_code or 0) == 200 and collection.body then
-      episodes.collection = collection.body
-    end
-    return episodes
-  end
-
-  local force_refresh = opts and opts.force_refresh
-  local all_types = opts and opts.all_types == true
-  local episodes_path = db.get_path(episode_id, all_types and "episodes_all" or "episodes")
-  if not force_refresh then
-    local cached = json_store.read(episodes_path, {
-      max_age = EPISODES_CACHE_MAX_AGE,
-      validate = function(data)
-        return data and data.data
-      end,
-    })
-    if cached then
-      mp.msg.verbose(
-        string.format(
-          "sync_context: episodes 缓存命中 episode_id=%s bgm_id=%s path=%s",
-          tostring(episode_id),
-          tostring(bgm_id),
-          episodes_path
-        )
-      )
-      return with_collection_status(cached)
-    end
-  end
-
-  mp.msg.verbose(
-    string.format(
-      "sync_context: episodes 缓存未命中 episode_id=%s bgm_id=%s refresh=%s",
-      tostring(episode_id),
-      tostring(bgm_id),
-      tostring(force_refresh == true)
-    )
-  )
-  local episodes = bangumi_api.get_user_episodes(bgm_id, {all_types = all_types})
-  if not episodes or tonumber(episodes.status_code or 0) ~= 200 or not episodes.body or not episodes.body.data then
-    return nil
-  end
-  json_store.write(episodes_path, episodes.body)
-  return with_collection_status(episodes.body)
-end
-
 -- 构造episode match
 local function construct_episode_match(episode_id, opts)
   local anime_id = math.floor(episode_id / 10000)
@@ -237,7 +183,7 @@ local function get_subject_cached(bgm_id, episode_id, opts)
     )
   )
   local res = bangumi_api.get_subject(bgm_id)
-  if not res or not res.body or tonumber(res.status_code or 0) >= 400 then
+  if not res or not res.body or not res.body.id or tonumber(res.status_code) ~= 200 then
     return nil
   end
   json_store.write(info_path, res.body)
@@ -302,7 +248,7 @@ local function bangumi_id_from_search_process(anime_info)
 
   for _, query in ipairs(queries) do
     local res = bangumi_api.search_subjects(query, {limit = 10, type_filter = {2}})
-    if res and tonumber(res.status_code or 0) < 400 and res.body and res.body.data then
+    if res and tonumber(res.status_code) == 200 and res.body and res.body.data then
       for index, item in ipairs(res.body.data) do
         local names = {item.name_cn, item.name}
         local exact = false
@@ -423,14 +369,7 @@ local function video_source_process(sync_opts)
     file_path = get_current_file_path()
   end
 
-  if is_remote_file then
-    remote_video_info = remote_video_info or video_info.get_url_info(remote_url or file_path)
-    if not remote_video_info then
-      mp.msg.verbose("sync_context: 无法获取远端视频信息")
-      mp.msg.error("无法获取远端视频信息")
-      return {status = "error", error = "VideoPathError", reason = "RemoteInfoUnavailable"}
-    end
-  else
+  if not is_remote_file then
     local file_info = file_path and mp_utils.file_info(file_path) or nil
     if not file_info or file_info.is_file ~= true then
       mp.msg.verbose("sync_context: 文件路径无效或不是文件")
@@ -455,7 +394,8 @@ local function video_source_process(sync_opts)
     }
   end
 
-  local filename = is_remote_file and remote_video_info.filename or file_path:match("([^/\\]+)$")
+  local filename = is_remote_file and ((remote_video_info and remote_video_info.filename)
+    or video_info.get_url_filename(remote_url)) or file_path:match("([^/\\]+)$")
   local identity = is_remote_file and match_identity.get_current()
     or match_identity.for_local_path(file_path, storage_config.matched_storage)
   local cache_key = identity.cache_key
@@ -470,6 +410,7 @@ local function video_source_process(sync_opts)
     cache_key = cache_key,
     identity = identity,
     storage_config = storage_config,
+    remote_url = remote_url,
     remote_video_info = remote_video_info,
     is_remote_file = is_remote_file,
   }
@@ -666,7 +607,7 @@ local function manual_bangumi_context_process(sync_opts, video_source, sync_stat
   if not binding then
     db.set_episode_info(runtime_episode_id, episode_info)
   end
-  return sync_context_build(
+  local result = sync_context_build(
     video_source,
     runtime_episode_id,
     episode_info,
@@ -675,6 +616,8 @@ local function manual_bangumi_context_process(sync_opts, video_source, sync_stat
     "https://bgm.tv/subject/" .. tostring(manual_bgm_id),
     episodes
   )
+  result.context.subject = subject.id and subject or nil
+  return result
 end
 
 -- 处理 dandanplay episode_id 获取流程，包括强制 ID、自动加载和候选匹配。
@@ -709,7 +652,12 @@ local function dandanplay_context_process(sync_opts, video_source, sync_state)
   end
 
   if not episode_id then
-    local matches = get_match_info(video_source.file_path, video_source.remote_video_info)
+    -- 只有确实需要弹弹play匹配时才下载远端文件头，缓存命中和手动绑定直接跳过。
+    local info = video_source.remote_video_info
+    if video_source.is_remote_file and not info then
+      info = video_info.get_url_info(video_source.remote_url)
+    end
+    local matches = get_match_info(video_source.file_path, info)
     mp.msg.verbose("sync_context: 匹配候选数=" .. tostring(#matches))
     if #matches > 1 then
       -- 已无法可靠推算集数时，也不能用另一个目录或季度的手选结果替用户决定。
@@ -910,22 +858,7 @@ local function sync_context_execute(opts)
   )
 end
 function M.sync_context(opts)
-  return {
-    execute = function()
-      return sync_context_execute(opts)
-    end,
-    async = function(cb)
-      cb = cb or {}
-      cb.resp = cb.resp or function(_) end
-      cb.err = cb.err or function(_) end
-      local result = sync_context_execute(opts)
-      if result and result.status ~= "error" then
-        cb.resp(result)
-      else
-        cb.err(result)
-      end
-    end,
-  }
+  return task.operation(function() return sync_context_execute(opts) end)
 end
 
 -- 匹配视频（force_id可选）
@@ -936,52 +869,17 @@ function M.match(force_id)
     source = force_id and "manual" or "auto",
   }
 
-  return {
-    execute = function()
-      local result = sync_context_execute(opts)
-      if not result then
-        return nil
-      end
-      if result.status == "select" then
-        return {info = result.info, matches = result.matches}
-      end
-      if result.status == "ok" and result.context and result.context.episode_info then
-        local episode_info = result.context.episode_info
-        return {
-          info = episode_info,
-          desc = episode_info.animeTitle .. " " .. episode_info.episodeTitle,
-        }
-      end
-      return nil
-    end,
-    async = function(cb)
-      cb = cb or {}
-      cb.resp = cb.resp or function(_) end
-      cb.err = cb.err or function() end
-      local result = sync_context_execute(opts)
-      if not result then
-        cb.err()
-        return
-      end
-      if result.status == "select" then
-        cb.resp({info = result.info, matches = result.matches})
-        return
-      end
-      if result.status == "ok" and result.context and result.context.episode_info then
-        local episode_info = result.context.episode_info
-        cb.resp({
-          info = episode_info,
-          desc = episode_info.animeTitle .. " " .. episode_info.episodeTitle,
-        })
-        return
-      end
-      cb.err()
-    end,
-  }
+  return task.operation(function()
+    local result = sync_context_execute(opts)
+    if result and result.status == "select" then
+      return {info = result.info, matches = result.matches}
+    end
+    if result and result.status == "ok" and result.context and result.context.episode_info then
+      local info = result.context.episode_info
+      return {info = info, desc = info.animeTitle .. " " .. info.episodeTitle}
+    end
+  end)
 end
-
-
--- 打开URL
 
 M.construct_episode_match = construct_episode_match
 M.get_anime_info_cached = get_anime_info_cached

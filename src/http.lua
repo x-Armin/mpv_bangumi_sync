@@ -1,3 +1,4 @@
+local task = require "src.core.task"
 local mp_utils = require "mp.utils"
 
 local M = {}
@@ -5,7 +6,7 @@ local M = {}
 -- 使用curl进行HTTP请求
 -- @param url string 请求URL
 -- @param options table 请求选项 {method, headers, params, data, proxy}
--- @return table {status_code, body, headers}
+-- 在 task 中等待响应，非 JSON 内容保留在 raw_body。
 function M.request(url, options)
   options = options or {}
   local method = options.method or "GET"
@@ -18,10 +19,8 @@ function M.request(url, options)
 
   -- 构建curl命令
   local args = {"curl", "-s", "-S", "-X", method}
-  if options.timeout then
-    table.insert(args, "--max-time")
-    table.insert(args, tostring(options.timeout))
-  end
+  table.insert(args, "--max-time")
+  table.insert(args, tostring(options.timeout or 30))
 
   if proxy and proxy ~= "" then
     table.insert(args, "--proxy")
@@ -58,10 +57,8 @@ function M.request(url, options)
     table.insert(args, "-H")
     table.insert(args, "Content-Type: application/json")
     table.insert(args, "-d")
-    -- 使用utils的format_json
-    local utils = require "src.utils"
-    local json_data = utils.format_json(data)
-    table.insert(args, json_data)
+    local json = assert(mp_utils.format_json(data))
+    table.insert(args, json)
   end
 
   -- 让 curl 在输出末尾写入一个可识别的状态码标记，便于解析真实的 HTTP status
@@ -79,64 +76,24 @@ function M.request(url, options)
     detach = detach,
   }
 
-  local function parse_result(result)
-    if result and result.status and result.status ~= 0 then
-      mp.msg.error("HTTP request subprocess failed: " .. (result.stderr or ""))
-    end
-    if detach then
-      return {status_code = 0, body = "", raw_body = "", detached = true}
-    end
-    local stdout = result and result.stdout or ""
-    local status_code = tonumber(stdout:match("__HTTP_STATUS__:(%d%d%d)%s*$"))
-    local body = stdout:gsub("\n__HTTP_STATUS__:%d%d%d%s*$", "")
-    return {
-      status_code = status_code or 0,
-      body = mp_utils.parse_json(body) or body,
-      raw_body = body,
-    }
+  local result = task.command(command)
+  if result.status ~= 0 then
+    mp.msg.error("HTTP request subprocess failed: " .. (result.stderr or ""))
+    return {status_code = 0, body = {}, raw_body = ""}
+  end
+  if detach then
+    return {status_code = 0, body = {}, raw_body = "", detached = true}
   end
 
-  if options.callback then
-    return mp.command_native_async(command, function(success, result)
-      options.callback(parse_result(success and result or nil))
-    end)
-  end
-  return parse_result(mp.command_native(command))
-end
-
--- GET请求
-function M.get(url, options)
-  options = options or {}
-  options.method = "GET"
-  return M.request(url, options)
-end
-
--- POST请求
-function M.post(url, options)
-  options = options or {}
-  options.method = "POST"
-  return M.request(url, options)
-end
-
--- PUT请求
-function M.put(url, options)
-  options = options or {}
-  options.method = "PUT"
-  return M.request(url, options)
-end
-
--- PATCH请求
-function M.patch(url, options)
-  options = options or {}
-  options.method = "PATCH"
-  return M.request(url, options)
-end
-
--- DELETE请求
-function M.delete(url, options)
-  options = options or {}
-  options.method = "DELETE"
-  return M.request(url, options)
+  local stdout = result.stdout or ""
+  local status_code = tonumber(stdout:match("\n__HTTP_STATUS__:(%d%d%d)%s*$"))
+  local body = stdout:gsub("\n__HTTP_STATUS__:%d%d%d%s*$", "")
+  local parsed = body ~= "" and mp_utils.parse_json(body) or nil
+  return {
+    status_code = status_code or 0,
+    body = type(parsed) == "table" and parsed or {},
+    raw_body = body,
+  }
 end
 
 return M
