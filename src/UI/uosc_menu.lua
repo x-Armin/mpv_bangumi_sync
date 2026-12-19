@@ -126,16 +126,22 @@ end
 function M.open_episode_status_menu(state)
   state = state or {}
   local current_status = state.EpisodeStatusText or "未获取"
+  local pending = state.PendingEpisode
+  local function action_title(status, name)
+    if not pending or pending.status ~= status then return "标记为" .. name end
+    if pending.phase == "syncing" then return "正在同步" .. name end
+    return "立即同步" .. name
+  end
   local items = {
     {
-      title = "标记为已看",
+      title = action_title(2, "已看"),
       hint = current_status == "已看" and "当前" or nil,
       value = { "script-message-to", mp.get_script_name(), "bgm-set-episode-status", "2" },
       keep_open = false,
       selectable = true,
     },
     {
-      title = "标记为未看",
+      title = pending and pending.phase == "deferred" and "取消待同步" or action_title(0, "未看"),
       hint = current_status == "未看" and "当前" or nil,
       value = { "script-message-to", mp.get_script_name(), "bgm-set-episode-status", "0" },
       keep_open = false,
@@ -269,13 +275,6 @@ end
 
 function M.show_episode_list(state, episodes_data, message, update, preserve_selection)
   local current = state.CurrentEpisodeInfo or {}
-  local local_data = state.EpisodesData or {}
-  local statuses = {}
-  for _, item in ipairs(local_data.data or {}) do
-    if item.episode and item.episode.id then
-      statuses[tostring(item.episode.id)] = item.type
-    end
-  end
   local episodes = {}
   for _, item in ipairs(episodes_data and episodes_data.data or {}) do
     if type(item.episode) == "table" then
@@ -304,12 +303,11 @@ function M.show_episode_list(state, episodes_data, message, update, preserve_sel
     local label = ep_type == 0 and ("第" .. number .. "话")
       or ((types[ep_type] or "其他") .. " " .. number)
     local is_current = current.bgmEpisodeId ~= nil and tostring(ep.id) == tostring(current.bgmEpisodeId)
-    local status = statuses[tostring(ep.id)] or item.type
-    -- 与信息窗口一致：条目看过时正片视为已看，SP 等保留各自状态。
-    if ep_type == 0 and episode_status.collection_is_watched(local_data.collection) then status = 2 end
+    local pending = state.PendingEpisodes and state.PendingEpisodes[tonumber(ep.id)]
+    local status_text = episode_status.sync_text(pending) or episode_status.map_status(tonumber(item.type))
     items[#items + 1] = {
       title = label .. "  " .. (non_empty(ep.name_cn) or non_empty(ep.name) or "暂无标题"),
-      hint = (is_current and "播放中 · " or "") .. episode_status.map_status(tonumber(status)),
+      hint = (is_current and "播放中 · " or "") .. status_text,
       active = is_current,
       bold = is_current,
       value = {"script-message-to", mp.get_script_name(), "bgm-noop"},

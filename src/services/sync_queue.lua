@@ -1,59 +1,228 @@
--- 写入按提交顺序执行，生命周期独立于当前播放文件。
-local service = require "src.services.bangumi_service"
+-- 待提交的目标状态和已确认的剧集缓存分开。所有写请求串行执行，切集不取消。
 local task = require "src.core.task"
-local M = {}
-local queue = {}
-local closing = false
+local sync_store = require "src.core.sync_store"
+local service = require "src.services.bangumi_service"
 
-local function run_next()
-  local job = queue[1]
-  if not job then
+local M = {}
+local delays = {10, 30, 60, 300}
+local entries = {}
+local listener, retry_timer, running, scope
+local enabled, closing, dirty = true, false, false
+local pump
+
+local function persist()
+  dirty = not sync_store.save_pending(entries)
+  if dirty then
+    mp.msg.error("无法保存待同步队列")
+    mp.osd_message("待同步队列保存失败，退出后可能丢失进度", 4)
+  end
+end
+
+local function notify(batch, result)
+  if listener and #batch > 0 then
+    local ok, err = pcall(listener, batch, result)
+    if not ok then mp.msg.error("刷新同步状态失败: " .. tostring(err)) end
+  end
+end
+
+function M.get(subject_id, episode_id)
+  for index, entry in ipairs(entries) do
+    if entry.subject_id == tonumber(subject_id) and entry.episode_id == tonumber(episode_id) then
+      return entry, index
+    end
+  end
+end
+
+function M.for_subject(subject_id)
+  local states = {}
+  for _, entry in ipairs(entries) do
+    if entry.subject_id == tonumber(subject_id) then states[entry.episode_id] = entry end
+  end
+  return states
+end
+
+local function same_batch(a, b)
+  return a.auto and b.auto and a.storage_key == b.storage_key and a.subject_id == b.subject_id
+end
+
+local function stop_retry_timer()
+  if retry_timer then retry_timer:kill(); retry_timer = nil end
+end
+
+local function next_batch()
+  local batch, earliest = {}, nil
+  local now = mp.get_time()
+  for _, entry in ipairs(entries) do
+    if entry.phase == "retry" and not closing then
+      if entry.retry_at <= now then
+        entry.phase = "queued"
+      else
+        earliest = math.min(earliest or entry.retry_at, entry.retry_at)
+      end
+    end
+    if entry.phase == "queued" and (#batch == 0 or same_batch(batch[1], entry)) then
+      batch[#batch + 1] = entry
+    end
+  end
+  if #batch == 0 and earliest then
+    retry_timer = mp.add_timeout(earliest - now, function()
+      retry_timer = nil
+      pump()
+    end)
+  end
+  return batch
+end
+
+local function finish_batch(batch, result)
+  local changed = {}
+  for _, entry in ipairs(batch) do
+    local current, index = M.get(entry.subject_id, entry.episode_id)
+    -- 请求期间用户可能已经撤销或反向标记。旧回调不能删除或覆盖新目标。
+    if current == entry then
+      changed[#changed + 1] = entry
+      if result.success or result.uncollected then
+        table.remove(entries, index)
+      elseif not result.retryable then
+        entry.phase = "blocked"
+        entry.code = result.code
+      elseif entry.auto and not enabled then
+        entry.phase = "paused"
+      else
+        entry.attempts = math.min((entry.attempts or 0) + 1, #delays)
+        entry.phase = "retry"
+        entry.retry_at = mp.get_time() + delays[entry.attempts]
+      end
+    end
+  end
+  if dirty or result.success or result.uncollected then persist() end
+  notify(changed, result)
+  return changed
+end
+
+pump = function()
+  if running then return end
+  stop_retry_timer()
+  local batch = next_batch()
+  if #batch == 0 then
     if closing then mp.keep_running = false end
     return
   end
-  local function finish(result)
-    if job.done then
-      local ok, err = pcall(job.done, result)
-      if not ok then mp.msg.error("同步结果处理失败: " .. tostring(err)) end
-    end
-    table.remove(queue, 1)
-    run_next()
+
+  local job = {}
+  running = job
+  for _, entry in ipairs(batch) do entry.phase = "syncing" end
+  notify(batch)
+  local function done()
+    if running ~= job then return end
+    running = nil
+    pump()
   end
-  task.run(job.work, {resp = finish, err = function() finish(nil) end})
-end
-
-local function enqueue(work, done)
-  queue[#queue + 1] = {work = work, done = done}
-  if #queue == 1 then run_next() end
-end
-
-function M.update(opts, done)
-  if closing then return end
-  enqueue(function() return service.update_episode(opts) end, done)
-end
-
-function M.flush(opts)
-  enqueue(function() return service.flush_pending(opts) end, function(results)
-    local count = 0
-    for _, result in ipairs(results or {}) do
-      count = count + result.count
+  job.cancel = task.run(function()
+    local result = service.submit(batch)
+    local changed = finish_batch(batch, result)
+    job.settled = true
+    if result.success and batch[1].status == 2 and #changed == #batch then
+      if service.complete(batch[1].subject_id, result) then
+        notify(changed, {collection_completed = true})
+      end
     end
-    if count > 0 then mp.msg.info("提交批量同步集数: " .. count) end
-  end)
+    return true
+  end, {
+    resp = done,
+    err = function()
+      if not job.settled then finish_batch(batch, {retryable = true}) end
+      done()
+    end,
+  })
+end
+
+function M.start(auto_enabled, on_change)
+  if running and running.cancel then running.cancel() end
+  running = nil
+  enabled, listener, scope = auto_enabled, on_change, sync_store.scope()
+  entries, dirty = sync_store.load_pending(), false
+  for _, entry in ipairs(entries) do
+    entry.phase = entry.auto and not enabled and "paused" or "queued"
+  end
+  pump()
+end
+
+function M.update(opts)
+  if closing or (opts.auto and not enabled) then return end
+  local old, index = M.get(opts.subject_id, opts.episode_id)
+  if old then
+    if opts.auto or (old.status == opts.status and old.phase == "syncing") then return end
+    old.superseded = true
+    table.remove(entries, index)
+    if opts.status == 0 and old.phase == "deferred" then
+      persist()
+      notify({old}, {cancelled = true})
+      return
+    end
+  end
+
+  local storage = opts.storage or {}
+  local entry = {
+    subject_id = tonumber(opts.subject_id), episode_id = tonumber(opts.episode_id),
+    runtime_id = tonumber(opts.runtime_id), status = opts.status, auto = opts.auto == true,
+    storage_key = storage.key or "storage1", phase = opts.auto and "deferred" or "queued",
+  }
+  entries[#entries + 1] = entry
+  persist() -- 在收藏检查及任何网络等待之前保存，包括尚未达到批量阈值的记录。
+  if entry.auto then
+    local threshold = tonumber(storage.batch_sync_threshold) or 1
+    local waiting = {}
+    for _, item in ipairs(entries) do
+      if item.phase == "deferred" and same_batch(item, entry) then waiting[#waiting + 1] = item end
+    end
+    if threshold > 0 and #waiting >= threshold then
+      for _, item in ipairs(waiting) do item.phase = "queued" end
+    end
+  end
+  if running or entry.phase == "deferred" then notify({entry}) end
+  pump()
+end
+
+local function flush()
+  for _, entry in ipairs(entries) do
+    if entry.phase == "deferred" or entry.phase == "retry" then entry.phase = "queued" end
+  end
+  pump()
+end
+
+function M.set_enabled(value)
+  if enabled == value then return end
+  enabled = value
+  if enabled then
+    for _, entry in ipairs(entries) do
+      if entry.phase == "paused" then entry.phase = "queued" end
+    end
+    pump()
+  else
+    flush()
+  end
+end
+
+function M.account_changed()
+  return scope ~= sync_store.scope()
 end
 
 function M.shutdown()
   if closing then return end
   closing = true
-  -- mpv 在 shutdown 时默认退出 Lua 事件循环。保留回调直至队列排空，
-  -- 或在超时后放弃等待，避免退出时卡在网络故障上。
+  stop_retry_timer()
+  if dirty then persist() end
+  -- 保留事件循环等待 HTTP 确认，超时后未确认的记录留到下次启动。
   mp.keep_running = true
-  M.flush({force = true, detach = true})
-  if #queue > 0 then
+  flush()
+  if running then
     mp.add_timeout(5, function()
-      mp.msg.warn("退出时仍有同步请求未完成")
+      if #entries > 0 then
+        mp.msg.warn("退出时仍有未确认的同步记录，下次启动时重试")
+      else
+        mp.msg.warn("单集同步已完成，退出时未等到番剧完结检查结果")
+      end
       mp.keep_running = false
-      -- 让事件循环从本轮计时器处理后立即返回。
       mp.add_timeout(0, function() end)
     end)
   end

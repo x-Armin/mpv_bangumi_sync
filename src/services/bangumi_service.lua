@@ -1,10 +1,7 @@
 local bangumi_api = require "src.bangumi_api"
 local config = require "src.config"
-local storage_gate = require "src.core.storage_gate"
 
 local M = {}
-
-local pending_episode_ids = {}
 
 local function is_auto_complete_enabled()
   return config.options and config.options.enable_auto_complete == true
@@ -12,7 +9,7 @@ end
 
 local function response_succeeded(res)
   local code = res and tonumber(res.status_code) or 0
-  return code ~= nil and code >= 200 and code < 300 and res.detached ~= true
+  return code >= 200 and code < 300
 end
 
 local function get_subject_eps(subject)
@@ -53,13 +50,6 @@ local function maybe_complete_subject(subject_id, synced_ids, collection_status,
   end
   if not includes_last then return false end
 
-  -- 立即同步复用本轮检查结果；延迟提交/重试没有该结果时再查询。
-  if collection_status == nil then
-    local collection = bangumi_api.get_user_collection(subject_id)
-    if not response_succeeded(collection) or type(collection.body) ~= "table" then return false end
-    collection_status = collection.body.type
-    subject_eps = get_subject_eps(collection.body.subject)
-  end
   if tonumber(collection_status) == 2 then return false end
 
   -- 收藏信息已带总话数时复用；字段缺失或无效才查询条目详情。
@@ -80,230 +70,65 @@ local function maybe_complete_subject(subject_id, synced_ids, collection_status,
   return true
 end
 
-local function is_auto_mark_enabled(opts)
-  opts = opts or {}
-  if opts.auto_mark_enabled ~= nil then
-    return opts.auto_mark_enabled == true
-  end
-  local config_opts = config and config.options or {}
-  return config_opts.enable_auto_mark ~= false
+-- 网络失败和限流可重试，认证错误及其他确定的客户端错误需要用户处理。
+local function failure(res)
+  local code = res and tonumber(res.status_code) or 0
+  local transient = code == 0 or code == 408 or code == 429 or code >= 500
+  return {success = false, code = code, retryable = transient}
 end
 
-local function normalize_batch_threshold(value, default_value)
-  local threshold = tonumber(value)
-  if threshold == nil then
-    threshold = default_value or 0
-  end
-  if threshold < 0 then
-    threshold = 0
-  end
-  return math.floor(threshold)
-end
-
-local function resolve_storage_config(opts)
-  opts = opts or {}
-  if opts.storage and opts.storage.key then
-    return opts.storage
-  end
-  local file_path = mp.get_property("path")
-  if file_path then
-    file_path = mp.command_native({"normalize-path", file_path})
-  end
-  return storage_gate.resolve_storage(file_path) or {
-    key = "storage1",
-    batch_sync_threshold = 1,
-  }
-end
-
-local function get_storage_threshold(storage_config)
-  return normalize_batch_threshold(storage_config and storage_config.batch_sync_threshold, 1)
-end
-
-local function get_pending_subject_set(storage_key, subject_id)
-  local group = pending_episode_ids[storage_key]
-  if not group then
-    group = {}
-    pending_episode_ids[storage_key] = group
-  end
-  local set = group[subject_id]
-  if not set then
-    set = {}
-    group[subject_id] = set
-  end
-  return set
-end
-
-local function count_pending(set)
-  local count = 0
-  for _ in pairs(set or {}) do
-    count = count + 1
-  end
-  return count
-end
-
-local function queue_pending_episode(storage_config, subject_id, episode_id, opts, collection_status, subject_eps)
-  if not subject_id or not episode_id then
-    return {queued = false, queued_count = 0, threshold = 0}
-  end
-  local storage_key = (storage_config and storage_config.key) or "storage1"
-  local threshold = get_storage_threshold(storage_config)
-  local set = get_pending_subject_set(storage_key, subject_id)
-  set[episode_id] = true
-  local count = count_pending(set)
-  if threshold > 0 and count >= threshold then
-    local results = M.flush_pending({
-      storage_key = storage_key,
-      subject_id = subject_id,
-      auto_mark_enabled = opts and opts.auto_mark_enabled,
-      collection_status = collection_status,
-      subject_eps = subject_eps,
-    })
-    local flushed = results and #results > 0
-    return {
-      queued = true,
-      queued_count = count,
-      threshold = threshold,
-      flushed = flushed,
-      flush_failed = not flushed,
-      flush_results = results,
-      collection_completed = flushed and results[1].collection_completed == true,
-    }
-  end
-  return {
-    queued = true,
-    queued_count = count,
-    threshold = threshold,
-    deferred = true,
-  }
-end
-
-local function flush_subject(storage_key, subject_id, set, opts)
-  local ids = {}
-  for episode_id in pairs(set) do ids[#ids + 1] = episode_id end
-  if #ids == 0 then return nil end
-  table.sort(ids)
-  -- 自动完结需要确认批次提交成功，不能把启动子进程当成已同步。
-  local detach = opts.detach == true and not is_auto_complete_enabled()
-  local res = bangumi_api.update_episodes_status(subject_id, ids, 2, {detach = detach})
-  local detached = res and res.detached == true
-  if not detached and not response_succeeded(res) then
-    mp.msg.error("Batch update episode status failed:", storage_key, subject_id)
-    return nil
-  end
-
-  local same = tonumber(opts.subject_id) == tonumber(subject_id)
-  local completed = not detached and maybe_complete_subject(subject_id, ids,
-    same and opts.collection_status or nil, same and opts.subject_eps or nil)
-  return {
-    storage_key = storage_key, subject_id = subject_id, count = #ids,
-    collection_completed = completed == true,
-  }
-end
-
-function M.flush_pending(opts)
-  opts = opts or {}
-  if not is_auto_mark_enabled(opts) and opts.force ~= true then return {} end
-
-  local results = {}
-  for storage_key, subjects in pairs(pending_episode_ids) do
-    if not opts.storage_key or opts.storage_key == storage_key then
-      for subject_id, set in pairs(subjects) do
-        if not opts.subject_id or tonumber(opts.subject_id) == tonumber(subject_id) then
-          local result = flush_subject(storage_key, subject_id, set, opts)
-          if result then results[#results + 1] = result end
-          if result or not next(set) then subjects[subject_id] = nil end
-        end
-      end
-      if not next(subjects) then pending_episode_ids[storage_key] = nil end
-    end
-  end
-  return results
-end
-
--- 只在确认未收藏或处于想看、搁置、抛弃时更新收藏，网络失败不能视作未收藏。
-local function prepare_update(subject_id, status)
+-- 队列负责分批和重试。每次提交都重新检查收藏，避免重试跳过未完成的前置操作。
+function M.submit(batch)
+  local first = batch[1]
+  local subject_id, status = first.subject_id, first.status
   local res = bangumi_api.get_user_collection(subject_id)
-  local missing = res and res.status_code == 404
-  if not missing and (not response_succeeded(res) or type(res.body) ~= "table" or not tonumber(res.body.type)) then
-    mp.msg.error("收藏状态检测失败，停止更新单集状态")
-    return nil
+  -- 等待收藏查询或更新时，用户可能已经反向标记，过滤尚未发出的旧操作。
+  local function active_ids()
+    local ids = {}
+    for _, entry in ipairs(batch) do
+      if not entry.superseded then ids[#ids + 1] = entry.episode_id end
+    end
+    return ids
   end
-  if status == 0 then return {uncollected = missing} end
+  local ids = active_ids()
+  if #ids == 0 then return {cancelled = true} end
+  local missing = res and res.status_code == 404
+  if not missing and not response_succeeded(res) then return failure(res) end
+  if missing and status == 0 then
+    return {success = false, uncollected = true}
+  end
 
-  local current = not missing and tonumber(res.body.type) or nil
-  local result = {
-    collection_status = current,
-    subject_eps = not missing and get_subject_eps(res.body.subject) or nil,
-  }
+  local current = not missing and type(res.body) == "table" and tonumber(res.body.type) or nil
+  if not missing and not current then return failure(nil) end
+  local subject_eps = not missing and get_subject_eps(res.body.subject) or nil
   local labels = {[1] = "想看", [4] = "搁置", [5] = "抛弃"}
   local previous = missing and "未看" or labels[current]
-  if previous then
-    if not response_succeeded(bangumi_api.update_user_collection(subject_id, 3)) then
-      mp.msg.error("更新用户收藏失败")
-      return nil
-    end
-    result.collection_status = 3
-    result.collection_update_message = "条目状态更新：" .. previous .. " -> 在看"
+  local message
+  if status == 2 and previous then
+    local update = bangumi_api.update_user_collection(subject_id, 3)
+    if not response_succeeded(update) then return failure(update) end
+    ids = active_ids()
+    if #ids == 0 then return {cancelled = true} end
+    current = 3
+    message = "条目状态更新：" .. previous .. " -> 在看"
   end
-  return result
+
+  local update
+  if first.auto then
+    update = bangumi_api.update_episodes_status(subject_id, ids, status)
+  else
+    update = bangumi_api.update_episode_status(first.episode_id, status)
+  end
+  if not response_succeeded(update) then return failure(update) end
+  return {
+    success = true, ids = ids, collection_status = current,
+    subject_eps = subject_eps, collection_update_message = message,
+  }
 end
 
-function M.update_episode(opts)
-  opts = opts or {}
-  local batch = opts.batch == true
-  local status = tonumber(opts.status) or 2
-  if batch and not is_auto_mark_enabled(opts) then return {disabled = true, skipped = true} end
-
-  local subject_id = tonumber(opts.subject_id or (opts.anime_info and opts.anime_info.bgm_id))
-  local episode_id = tonumber(opts.episode_id)
-  local storage_config = resolve_storage_config(opts)
-  if not subject_id or not episode_id then
-    mp.msg.error("缺少Bangumi条目或剧集ID，更新剧集失败")
-    return nil
-  end
-
-  local collection_resp = prepare_update(subject_id, status)
-  if not collection_resp or collection_resp.uncollected then return collection_resp end
-
-  local queue_result = nil
-  if batch and status == 2 then
-    queue_result = queue_pending_episode(
-      storage_config, subject_id, episode_id, opts, collection_resp.collection_status, collection_resp.subject_eps
-    )
-  else
-    local update_res = bangumi_api.update_episode_status(episode_id, status)
-    if not response_succeeded(update_res) then
-      mp.msg.error("更新剧集状态失败: " .. tostring(episode_id))
-      return nil
-    end
-    -- 已手动指定状态的集数不能再由旧批次覆盖。
-    for _, subjects in pairs(pending_episode_ids) do
-      local pending = subjects[subject_id]
-      if pending then pending[episode_id] = nil end
-    end
-    queue_result = {
-      queued = false,
-      queued_count = 0,
-      threshold = get_storage_threshold(storage_config),
-      collection_completed = status == 2 and maybe_complete_subject(
-        subject_id, {episode_id}, collection_resp.collection_status, collection_resp.subject_eps
-      ),
-    }
-  end
-
-  return {
-    success = true,
-    deferred = queue_result.deferred == true,
-    flushed = queue_result.flushed == true,
-    flush_failed = queue_result.flush_failed == true,
-    queued_count = queue_result.queued_count,
-    batch_sync_threshold = queue_result.threshold,
-    storage_key = storage_config and storage_config.key,
-    collection_completed = queue_result.collection_completed == true,
-    collection_update_message = queue_result.collection_completed and "条目状态更新：看过"
-      or collection_resp.collection_update_message,
-    collection_updated = queue_result.collection_completed == true or collection_resp.collection_update_message ~= nil,
-  }
+-- 单集确认后才检查自动完结。完结查询失败不能让已成功的单集再次入队。
+function M.complete(subject_id, result)
+  return maybe_complete_subject(subject_id, result.ids, result.collection_status, result.subject_eps)
 end
 
 return M

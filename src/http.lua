@@ -15,7 +15,6 @@ function M.request(url, options)
   local data = options.data
   local proxy = options.proxy
   local skip_cert_verify = options.skip_cert_verify == true
-  local detach = options.detach == true
 
   -- 构建curl命令
   local args = {"curl", "-s", "-S", "-X", method}
@@ -71,9 +70,8 @@ function M.request(url, options)
     name = "subprocess",
     args = args,
     playback_only = false,
-    capture_stdout = not detach,
-    capture_stderr = not detach,
-    detach = detach,
+    capture_stdout = true,
+    capture_stderr = true,
   }
 
   local result = task.command(command)
@@ -81,10 +79,6 @@ function M.request(url, options)
     mp.msg.error("HTTP request subprocess failed: " .. (result.stderr or ""))
     return {status_code = 0, body = {}, raw_body = ""}
   end
-  if detach then
-    return {status_code = 0, body = {}, raw_body = "", detached = true}
-  end
-
   local stdout = result.stdout or ""
   local status_code = tonumber(stdout:match("\n__HTTP_STATUS__:(%d%d%d)%s*$"))
   local body = stdout:gsub("\n__HTTP_STATUS__:%d%d%d%s*$", "")

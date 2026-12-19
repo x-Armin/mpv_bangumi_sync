@@ -24,20 +24,30 @@ local function fail()
   mp.commandv("quit", 1)
 end
 
+package.loaded["src.core.sync_store"] = {
+  scope = function() return "test" end,
+  load_pending = function() return {} end,
+  save_pending = function() return true end,
+}
 package.loaded["src.services.bangumi_service"] = {
-  update_episode = subprocess,
-  flush_pending = function()
-    assert(completed, "退出时先前的任务尚未完成")
-    if timeout_test then
-      -- 测试模式模拟不再返回的子进程，退出必须在 5 秒后完成。
-      coroutine.yield(function() end)
+  submit = function(batch)
+    if batch[1].episode_id == 1 then
+      completed = subprocess()
+    else
+      assert(completed, "退出时先前的任务尚未完成")
+      if timeout_test then
+        -- 模拟子进程无响应，退出必须在 5 秒后完成。
+        coroutine.yield(function() end)
+      end
+      subprocess()
+      mp.msg.info("PASS: 实际子进程、菜单消息、退出时队列")
     end
-    subprocess()
-    mp.msg.info("PASS: 实际子进程、菜单消息、退出时队列")
-    return {}
+    return {success = true}
   end,
+  complete = function() return false end,
 }
 local queue = require "src.services.sync_queue"
+queue.start(true)
 mp.register_event("shutdown", queue.shutdown)
 local watchdog = mp.add_timeout(5, fail)
 task.run(function()
@@ -56,7 +66,9 @@ end, {
   resp = function(result)
     if not result then return fail() end
     watchdog:kill()
-    queue.update({}, function(ok) completed = ok end)
+    queue.update({subject_id = 1, episode_id = 1, status = 2})
+    queue.update({subject_id = 1, episode_id = 2, status = 2, auto = true,
+      storage = {key = "test", batch_sync_threshold = 0}})
     mp.commandv("quit", 0)
   end,
   err = fail,

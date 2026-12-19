@@ -36,7 +36,8 @@ local function run()
   }
 
   local function property(name) return props[name] end
-  local timer, overlay
+  local timer, overlay, retry_timer
+  local now = 0
   mp = setmetatable({
     register_event = function(name, fn) events[name] = fn end,
     register_script_message = function(name, fn) messages[name] = fn end,
@@ -52,7 +53,13 @@ local function run()
       timer = {tick = fn, kill = function() timer = nil end}
       return timer
     end,
-    add_timeout = function() return {kill = function() end} end,
+    get_time = function() return now end,
+    add_timeout = function(delay, tick)
+      local t = {delay = delay, tick = tick}
+      t.kill = function() if retry_timer == t then retry_timer = nil end end
+      if delay >= 10 then retry_timer = t end
+      return t
+    end,
     osd_message = function(msg) osd[#osd + 1] = msg end,
     commandv = function(_, _, action, json)
       if action == "update-menu" or action == "open-menu" then
@@ -72,6 +79,13 @@ local function run()
     abort_async_command = function(req) req.aborted = true end,
   }, {__index = real_mp})
 
+  local function fire_retry(delay)
+    local t = retry_timer
+    check(t and t.delay == delay, "重试间隔应为 " .. delay .. " 秒")
+    now, retry_timer = now + delay, nil
+    t.tick()
+  end
+  local function saved() return require("src.core.sync_store").load_pending() end
   local function request(pattern)
     local req = requests[#requests]
     check(req and req.args:find(pattern, 1, true), "期望 " .. pattern .. "，实际 " .. tostring(req and req.args))
@@ -121,8 +135,6 @@ local function run()
   check(first.args:find("episode_type=0") and first.args:find("--proxy proxy --insecure", 1, true), "代理或正片过滤丢失")
   respond(first, {total = 2, data = {episode(101, 1)}})
   respond(request("offset=1"), {total = 2, data = {episode(102, 2)}})
-  respond(request("/v0/me"), {username = "tester"})
-  respond(request("/users/tester/collections/99"), {type = 3})
   check(menus[#menus].items[1].title:find("ep2") and timer, "完成后没有更新菜单或启动定时器")
 
   check(overlay and overlay:find("Example"), "详情面板未更新")
@@ -132,10 +144,100 @@ local function run()
   load("Example.S01E02.mkv")
   messages["bgm-info-panel"]("show")
   messages["bgm-info-panel"]("hide")
-  check(#requests == count + 1, "重播请求数异常")
-  respond(request("/users/tester/collections/99"), {type = 3})
+  check(#requests == count, "重播请求数异常")
   check(timer, "重播后没有恢复进度检测")
   check(not overlay, "已关闭的面板又被打开")
+
+  local path = require("src.db").get_path(100002, "episodes")
+  local function cached() return utils.parse_json(files[path]) end
+  local cache = require "src.services.episode_cache"
+  check(not cache.read(path, 77), "手动改绑后误用了其他条目的缓存")
+  messages["open-bangumi-info"]()
+  props["time-pos"] = 95
+  timer.tick()
+  check(not timer and saved()[1].episode_id == 102, "查询收藏前未保存待同步记录")
+  respond(request("/v0/me"), {}, 503)
+  local function check_failure()
+    local items = menus[#menus].items
+    check(items[2].title:find("同步失败，待重试") and items[3].title:find("0 / 2"), "失败时误报已看")
+    check(cached().data[2].type == 0 and #saved() == 1, "失败污染缓存或丢失队列")
+  end
+  check_failure()
+  config.config.access_token = "another"
+  check(#saved() == 0 and not cache.read(path, 99), "不同令牌读到了相同队列或进度")
+  config.config.access_token = "test"
+  fire_retry(10)
+  respond(request("/v0/me"), {username = "tester"})
+  respond(request("/users/tester/collections/99"), {type = 3})
+  respond(request("-X PATCH"), {}, 503)
+  check_failure()
+  messages["bgm-open-episode-list"]()
+  check(menus[#menus].items[3].items[3].hint:find("同步失败"), "单集列表没有提示失败")
+  check(retry_timer.delay == 30, "重试没有退避")
+  events.shutdown()
+  respond(request("/users/tester/collections/99"), {type = 3})
+  respond(request("-X PATCH"), {}, 503)
+  check(not mp.keep_running and #saved() == 1, "退出失败丢失待同步记录")
+
+  -- 重建脚本和所有模块，只复用配置、路径和模拟磁盘。恢复任务无需再次达到阈值。
+  for key in pairs(package.loaded) do
+    if key:match("^src%.") and key ~= "src.core.json_store" and key ~= "src.paths" and key ~= "src.config" then
+      package.loaded[key] = nil
+    end
+  end
+  requests, messages, events, menus, osd = {}, {}, {}, {}, {}
+  mp.keep_running, props["time-pos"] = true, nil
+  assert(loadfile(dir .. "/../main.lua"))()
+  local restored = request("/users/tester/collections/99")
+  messages["uosc-version"]()
+  load("Example.S01E02.mkv")
+  messages["open-bangumi-info"]()
+  check(menus[#menus].items[2].title:find("同步中") and not timer, "重启未显示恢复进度")
+  respond(restored, {type = 3})
+  respond(request("-X PATCH"), {}, 503)
+  check_failure()
+  messages["bgm-set-episode-status"]("2")
+  respond(request("/users/tester/collections/99"), {type = 3})
+  respond(request("-X PUT"), {}, 204)
+  check(not retry_timer and #saved() == 0 and cached().data[2].type == 2, "手动重试成功后未确认状态")
+  check(menus[#menus].items[3].title:find("1 / 2") and not timer, "确认成功后进度错误")
+  messages["bgm-set-episode-status"]("0")
+  respond(request("/users/tester/collections/99"), {type = 3})
+  respond(request("-X PUT"), {}, 204)
+  check(not timer and cached().data[2].type == 0, "撤销后不应立即触发自动同步")
+  load("Example.S01E02.mkv")
+  check(timer, "重新播放未恢复自动点格子")
+
+  -- 收藏检查期间撤销，不再执行过时的“加入在看”或点亮操作。
+  messages["bgm-set-episode-status"]("2")
+  local preflight = request("/users/tester/collections/99")
+  messages["bgm-set-episode-status"]("0")
+  respond(preflight, {}, 404)
+  local undo = request("/users/tester/collections/99")
+  check(undo ~= preflight and undo.args:find("-X GET", 1, true), "已撤销的自动收藏仍在执行")
+  respond(undo, {}, 404)
+  check(#saved() == 0, "未收藏时撤销没有清理队列")
+  load("Example.S01E02.mkv")
+
+  -- 自动标记已经发出，此时撤销，迟到的成功回调不能覆盖新目标。
+  props["time-pos"] = 95
+  timer.tick()
+  respond(request("/users/tester/collections/99"), {type = 3})
+  local stale = request("-X PATCH")
+  messages["bgm-set-episode-status"]("0")
+  check(saved()[1].status == 0 and requests[#requests] == stale, "撤销没有串行等待旧请求")
+  respond(stale, {}, 204)
+  check(saved()[1].status == 0 and cached().data[2].type == 0, "旧响应覆盖新目标")
+  respond(request("/users/tester/collections/99"), {type = 3})
+  respond(request("-X PUT"), {}, 204)
+  check(not timer and #saved() == 0, "撤销后自动重新点格子")
+  props["time-pos"] = nil
+  load("Example.S01E02.mkv")
+
+  -- 认证失败暂停定时重试，允许用户立即再次提交。
+  messages["bgm-set-episode-status"]("2")
+  respond(request("/users/tester/collections/99"), {}, 401)
+  check(not retry_timer and #saved() == 1 and menus[#menus].items[2].title:find("令牌"), "认证错误应提示修复配置")
 
   -- 同时刷新和标记，先完成写入，再收到旧列表。
   messages["bgm-info-menu-event"]('{"type":"activate","action":"refresh"}')
@@ -147,7 +249,6 @@ local function run()
   respond(writing, {type = 3})
   respond(request("/episodes/102"), {}, 204)
   respond(refresh, {total = 2, data = {episode(101, 1), episode(102, 2)}})
-  respond(request("/users/tester/collections/99"), {type = 3})
   check(menus[#menus].items[2].title:find("已看") and not timer, "旧刷新结果覆盖了刚提交的状态")
 
   messages["bgm-search-subjects"]("old")
@@ -196,7 +297,6 @@ local function run()
   respond(background, {data = {{id = 55, name = "wrong"}}})
   check(count == #requests, "过时的流媒体搜索仍在获取详情")
   respond(all, {total = 1, data = {{type = 0, episode = special}}})
-  respond(request("/users/tester/collections/77"), {type = 3})
   respond(request("/subjects/77"), {id = 77, name = "Manual"})
   check(timer and overlay and overlay:find("special"), "手动绑定后没有显示选中的特别篇")
   props["time-pos"] = 95
@@ -233,29 +333,47 @@ local function run()
   io.open, mp.get_time, mp.add_timeout = original_open, original_time, original_timeout
 
   local queue = require "src.services.sync_queue"
-  local function enqueue(id, done)
-    queue.update({subject_id = 99, episode_id = id, batch = true,
-      storage = {key = "test", batch_sync_threshold = 2}}, done)
+  local function enqueue(id)
+    queue.update({subject_id = 99, episode_id = id, runtime_id = 100002, auto = true, status = 2,
+      storage = {key = "test", batch_sync_threshold = 2}})
   end
-  local results = {}
-  local function record(result) results[#results + 1] = result or false end
-  enqueue(101, record)
-  local one = request("/users/tester/collections/99")
-  enqueue(102, record)
-  check(requests[#requests] == one, "批量写入未串行")
-  respond(one, {type = 3})
+  count = #requests
+  enqueue(101)
+  check(queue.get(99, 101).phase == "deferred" and #saved() == 1, "批量等待未持久化")
+  queue.update({subject_id = 99, episode_id = 101, status = 0})
+  check(#saved() == 0 and #requests == count, "取消未提交的标记应无需请求")
+  enqueue(101)
+  queue.set_enabled(false)
+  respond(request("/users/tester/collections/99"), {}, 503)
+  check(not retry_timer and queue.get(99, 101).phase == "paused", "禁用后仍在重试")
+  queue.set_enabled(true)
+  respond(request("/users/tester/collections/99"), {type = 3})
+  respond(request("-X PATCH"), {}, 204)
+  check(#saved() == 0, "重新启用后未补交")
+
+  queue.update({subject_id = 99, episode_id = 101, runtime_id = 100002, status = 0})
+  respond(request("/users/tester/collections/99"), {type = 3})
+  respond(request("-X PUT"), {}, 204)
+  enqueue(101)
+  enqueue(102)
   respond(request("/users/tester/collections/99"), {type = 3})
   local batch = request("-X PATCH")
   check(batch.args:find("101") and batch.args:find("102"), "丢失待同步集数")
   respond(batch, {}, 503)
-  check(results[1].deferred and results[2].flush_failed, "批量失败没有保留重试状态")
+  check(cached().data[1].type == 0 and cached().data[2].type == 0, "失败批次被记为已看")
+  check(#saved() == 2 and queue.get(99, 101).phase == "retry", "批量失败没有保留重试状态")
+  for _, delay in ipairs({10, 30, 60, 300, 300}) do
+    fire_retry(delay)
+    respond(request("/users/tester/collections/99"), {}, 429)
+  end
   config.options.enable_auto_complete = true
   events.shutdown()
+  respond(request("/users/tester/collections/99"), {type = 3, subject = {eps = 2}})
   local retry = request("-X PATCH")
   check(retry ~= batch and not retry.cmd.detach and mp.keep_running, "退出时未等待重试")
   respond(retry, {}, 204)
+  check(#saved() == 0 and cached().data[1].type == 2 and cached().data[2].type == 2, "批量确认遗漏单集")
   respond(request("/collections/99/episodes"), {total = 2, data = {episode(101, 1, 2), episode(102, 2, 2)}})
-  respond(request("/users/tester/collections/99"), {type = 3, subject = {eps = 2}})
   respond(request("-X PATCH"), {}, 204)
   check(not mp.keep_running, "同步结束后没有退出事件循环")
 end

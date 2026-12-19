@@ -8,7 +8,6 @@ local bangumi_api = require "src.bangumi_api"
 local db = require "src.db"
 local utils = require "src.utils"
 local mp_utils = require "mp.utils"
-local json_store = require "src.core.json_store"
 local episode_status = require "src.services.episode_status"
 local match_identity = require "src.match_identity"
 local ui_menu = require "src.UI.uosc_menu"
@@ -95,7 +94,7 @@ local function log_auto_mark_mode()
   if AutoMarkEnabled then
     mp.msg.info("自动点格子：开启")
   else
-    mp.msg.info("自动点格子：禁用（仅展示，不同步）")
+    mp.msg.info("自动点格子：禁用（仍可手动同步）")
   end
 end
 
@@ -115,7 +114,8 @@ local function should_start_update_timer()
     and context ~= nil
     and context.matched == true
     and context.episodes_ready == true
-    and not context.updating
+    and not context.auto_suppressed
+    and not sync_queue.get(context.bgm_id, context.bgm_episode_id)
     and context.watched ~= true
     and context.anime_info ~= nil
 end
@@ -129,16 +129,8 @@ local function start_update_timer_if_needed()
   end
 
   UpdateEpisodeTimer = mp.add_periodic_timer(5, function()
-    if not AutoMarkEnabled then
-      stop_update_timer("自动点格子已禁用")
-      return
-    end
-    if not CurrentEpContext or CurrentEpContext.watched then
-      stop_update_timer("当前集已看过")
-      return
-    end
-    if not CurrentEpContext.episodes_ready then
-      mp.msg.verbose("Bangumi 剧集未更新或更新失败，跳过更新")
+    if not should_start_update_timer() then
+      stop_update_timer("当前集无需检测")
       return
     end
 
@@ -154,7 +146,7 @@ local function start_update_timer_if_needed()
     end
 
     stop_update_timer("到达进度阈值，开始同步")
-    mark_current_episode_status({status = 2, source = "auto", batch = true})
+    mark_current_episode_status({status = 2, source = "auto"})
   end)
 end
 
@@ -263,13 +255,17 @@ end
 
 local function get_info_menu_state()
   local context = CurrentEpContext or {}
+  local pending = sync_queue.for_subject(context.bgm_id)
+  local entry = pending[tonumber(context.bgm_episode_id)]
   return {
+    PendingEpisodes = pending,
+    PendingEpisode = entry,
     MatchMessage = MatchMessage,
     NotInStorage = NotInStorage,
     EpisodesData = context.episodes,
     UoscAvailable = UoscAvailable,
     CurrentEpisodeInfo = context.episode_info,
-    EpisodeStatusText = context.status_text,
+    EpisodeStatusText = episode_status.sync_text(entry) or context.status_text,
     EpisodeProgressText = context.progress_text,
     AutoMarkText = AutoMarkText,
     IsNetworkPath = is_current_stream(),
@@ -471,102 +467,76 @@ local function refresh_episodes()
   })
 end
 
-local function notify_mark(result, status, is_manual)
-  local collection_update_message = result.collection_update_message
-  if result.flush_failed then
-    local message = compose_sync_message(collection_update_message, "同步Bangumi追番进度失败，已保留待重试")
-    mp.msg.warn((message:gsub("\n", " | ")))
-    mp.osd_message(message, 3)
-  elseif result.deferred then
-    local message = compose_sync_message(collection_update_message, "已加入待批量同步队列")
-    mp.msg.info((message:gsub("\n", " | ")))
-    mp.osd_message(message, 3)
-  elseif is_manual then
-    local status_text = (status == 2) and "已看" or "未看"
-    mp.osd_message(compose_sync_message(collection_update_message, "已标记为" .. status_text), 2)
-  else
-    local message = compose_sync_message(collection_update_message, "同步Bangumi追番进度成功")
-    mp.msg.info((message:gsub("\n", " | ")))
-    mp.osd_message(message)
+-- 所有提交（包括重启恢复和后台重试）都走同一个确认和刷新流程。
+local function on_sync_change(batch, result)
+  local context = CurrentEpContext
+  if result and result.success then episode_cache.confirm(batch, context) end
+  if not context or tonumber(context.bgm_id) ~= batch[1].subject_id then return end
+
+  local current
+  for _, entry in ipairs(batch) do
+    if entry.episode_id == tonumber(context.bgm_episode_id) then current = entry end
   end
-  return true
+  if result and result.success then
+    update_episode_status_from_cache(context.episodes)
+  end
+  reconcile_update_timer()
+  update_info_menu_view()
+  if not current then return end
+
+  local message
+  if result and result.collection_completed then
+    message = "条目状态更新：看过"
+  elseif result and result.success then
+    local target = current.status == 2 and "已看" or "未看"
+    message = compose_sync_message(result.collection_update_message, "已同步为" .. target)
+  elseif result and result.cancelled then
+    message = "已取消当前集的待同步记录"
+  elseif result and result.uncollected then
+    message = "当前番剧未收藏"
+  elseif current.phase == "deferred" then
+    message = "已加入待批量同步队列"
+  elseif result and (current.phase ~= "retry" or current.attempts == 1) then
+    message = episode_status.sync_text(current)
+  end
+  if message then mp.osd_message(message, 3) end
 end
 
 mark_current_episode_status = function(opts)
-  opts = opts or {}
   local status = tonumber(opts.status)
-  local source = opts.source or "manual"
-  local is_manual = source == "manual"
-  if status ~= 0 and status ~= 2 then
-    if is_manual then
-      mp.osd_message("无效的剧集状态", 2)
-    end
-    return false
-  end
-
+  local auto = opts.source == "auto"
   local context = CurrentEpContext
-  if context and context.updating then
-    if is_manual then mp.osd_message("正在同步当前集，请稍候", 2) end
-    return false
+  if status ~= 0 and status ~= 2 then
+    mp.osd_message("无效的剧集状态", 2)
+    return
   end
-  if context and context.matched == true and context.bgm_episode_id then
-    local previous_status = context.episode_item and tonumber(context.episode_item.type) or nil
-    if previous_status == nil then
-      previous_status = context.watched and 2 or nil
-    end
-    if previous_status == status then
-      if is_manual then
-        local current_text = (status == 2) and "已看" or "未看"
-        mp.osd_message("当前已经是" .. current_text, 2)
-      end
-      return true
-    end
+  if not context or not context.matched or not context.bgm_episode_id then
+    if not auto then mp.osd_message("请先手动匹配当前集", 2) end
+    return
   end
 
-  if not context or context.matched ~= true or not context.bgm_episode_id then
-    if is_manual then
-      mp.osd_message("请先手动匹配当前集", 2)
-    else
-      mp.msg.verbose("自动标记跳过：当前集上下文已失效")
-    end
-    return false
+  local entry = sync_queue.get(context.bgm_id, context.bgm_episode_id)
+  if entry and (auto or (entry.phase == "syncing" and entry.status == status)) then
+    if not auto then mp.osd_message("正在同步当前集，请稍候", 2) end
+    return
+  end
+  -- 用户撤销自动标记后，本次播放不能因仍在阈值以上而立即重新提交。
+  if not auto then context.auto_suppressed = status == 0 end
+  if not entry and context.episode_item and tonumber(context.episode_item.type) == status then
+    reconcile_update_timer()
+    if not auto then mp.osd_message("当前已经是" .. (status == 2 and "已看" or "未看"), 2) end
+    return
   end
 
-  local episode_id = context.bgm_episode_id
-  context.updating = true
   stop_update_timer("正在同步")
   sync_queue.update({
     subject_id = context.bgm_id,
-    episode_id = episode_id,
+    episode_id = context.bgm_episode_id,
+    runtime_id = context.episode_id,
     status = status,
     storage = context.storage,
-    batch = opts.batch == true,
-    auto_mark_enabled = AutoMarkEnabled,
-  }, function(result)
-    context.updating = false
-    if not result or not result.success then
-      if CurrentEpContext == context then
-        if result and result.uncollected then
-          mp.osd_message("当前番剧未收藏", 2)
-        else
-          mp.osd_message(is_manual and "更新剧集状态失败" or "同步Bangumi追番进度失败", 3)
-        end
-        if is_manual then reconcile_update_timer() end
-      end
-      return
-    end
-    local active = CurrentEpContext
-    local saved, updated = episode_cache.mark(context, episode_id, status, result.collection_completed, active)
-    if updated then
-      update_episode_status_from_cache(active.episodes)
-      reconcile_update_timer()
-      update_info_menu_view()
-    end
-    if active ~= context then return end
-    if not saved then mp.msg.warn("单集状态已更新，但写入本地缓存失败") end
-    notify_mark(result, status, is_manual)
-  end)
-  return true
+    auto = auto,
+  })
 end
 
 local function apply_auto_mark_mode(opts)
@@ -579,15 +549,8 @@ local function apply_auto_mark_mode(opts)
     log_auto_mark_mode()
   end
 
-  if previous == true and AutoMarkEnabled == false then
-    sync_queue.flush({force = true})
-    stop_update_timer("自动点格子已禁用")
-  elseif previous == false and AutoMarkEnabled == true then
-    reconcile_update_timer()
-  elseif not AutoMarkEnabled then
-    stop_update_timer("自动点格子已禁用")
-  end
-
+  sync_queue.set_enabled(AutoMarkEnabled)
+  reconcile_update_timer()
   update_info_menu_view()
 end
 
@@ -607,7 +570,12 @@ local function toggle_network_mode_from_panel()
   mp.osd_message("网络模式：" .. (NetworkModeOverride == "file" and "完整文件" or "流媒体"), 2)
 end
 
+sync_queue.start(AutoMarkEnabled, on_sync_change)
 config.on_options_changed(function()
+  if sync_queue.account_changed() then
+    sync_queue.start(Options.enable_auto_mark ~= false, on_sync_change)
+    if mp.get_property("path") then init() end
+  end
   apply_auto_mark_mode()
 end)
 apply_auto_mark_mode({force_log = true})
@@ -679,7 +647,7 @@ local function get_episode_list_cached(context)
   end
   if context.episodes_path then
     -- 列表展示复用匹配缓存；过期检查与主动刷新仍由匹配流程负责。
-    local cached = json_store.read(context.episodes_path, {validate = episode_cache.valid})
+    local cached = episode_cache.read(context.episodes_path, context.bgm_id)
     if cached then
       context.episodes = cached
       return cached
@@ -706,6 +674,7 @@ mp.register_script_message("bgm-open-episode-list", function()
   end
   state.EpisodeListRequest = request
   ui_menu.show_episode_list(state, nil, "正在加载单集…")
+  local since = episode_cache.revision()
   CancelEpisodeList = bangumi_api.get_user_episodes_async(context.bgm_id, function(episodes)
     if CurrentEpContext ~= context or EpisodeListRequest ~= request then return end
     CancelEpisodeList = nil
@@ -715,10 +684,10 @@ mp.register_script_message("bgm-open-episode-list", function()
     if latest then
       episodes = latest
     elseif episodes then
-      context.episodes = episodes
-      if context.episodes_path then
-        json_store.write(context.episodes_path, episodes)
-      end
+      episode_cache.merge(episodes, context.bgm_id, since)
+      if context.episodes_path then episode_cache.save(context.episodes_path, context.bgm_id, episodes) end
+      update_episode_status_from_cache(episodes)
+      reconcile_update_timer()
     end
     state = get_info_menu_state()
     state.EpisodesData = episodes
@@ -789,5 +758,5 @@ end)
 
 mp.register_script_message("bgm-set-episode-status", function(status)
   mp.commandv("script-message-to", "uosc", "close-menu", "menu_bgm_status")
-  mark_current_episode_status({status = status, source = "manual", batch = false})
+  mark_current_episode_status({status = status, source = "manual"})
 end)
