@@ -1,4 +1,5 @@
 local utils = require "src.utils"
+local local_title = require "src.local_title"
 
 local M = {}
 
@@ -510,7 +511,7 @@ function M.get_current_title_info()
   local path = mp.get_property("path")
   if not path or path == "" then return nil end
   if not utils.is_protocol(path) then
-    return require("src.match_identity").get_current()
+    return local_title.get_current()
   end
 
   local candidates = {}

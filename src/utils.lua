@@ -1,4 +1,5 @@
 local mp_utils = require "mp.utils"
+local sha256 = require "src.sha256"
 local M = {}
 
 function M.table_merge(dest, source, forceOverride)
@@ -128,11 +129,17 @@ function M.stable_url_key(value)
   if value == nil then
     return nil
   end
-  local key = tostring(value):gsub("#.*$", ""):gsub("%?.*$", "")
-  return M.url_decode(key)
+  -- 查询参数可能决定具体单集。缓存中仅保存完整地址的摘要。
+  return "url:" .. sha256(tostring(value))
 end
 
--- 统一用于 Bangumi 搜索精确匹配和本地缓存键的标题清洗。
+-- 搜索时容忍标点差异。缓存需要保留能区分续作的符号。
+function M.normalize_cache_title(title)
+  if not title then return nil end
+  local normalized = title:lower():gsub("＋", "+"):gsub("　", ""):gsub("[%s_|]+", "")
+  return normalized ~= "" and normalized or nil
+end
+
 function M.normalize_search_title(title)
   if not title then
     return nil
@@ -235,6 +242,7 @@ end
 local NOISE_TAGS = {
   ["aac"] = true,
   ["ac3"] = true,
+  ["eac3"] = true,
   ["av1"] = true,
   ["bd"] = true,
   ["bdrip"] = true,

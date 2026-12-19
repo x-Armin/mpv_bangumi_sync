@@ -1,6 +1,6 @@
 local mp_utils = require "mp.utils"
 local paths = require "src.paths"
-local utils = require "src.utils"
+local json_store = require "src.core.json_store"
 local match_identity = require "src.match_identity"
 
 local M = {}
@@ -32,6 +32,7 @@ local function split_path(path)
     return nil, nil
   end
   local normalized = normalize_path(path)
+  if normalized:match("^url:%x+$") then return nil, normalized end
   local dir = normalized:match("^(.+)/[^/]+$")
   local filename = normalized:match("([^/]+)$")
   return dir, filename
@@ -42,6 +43,7 @@ local function resolve_folder_and_filename(path_or_dir)
     return nil, nil, nil
   end
   local normalized = normalize_path(path_or_dir)
+  if normalized:match("^url:%x+$") then return nil, normalized, normalized end
   local info = mp_utils.file_info(path_or_dir)
   if info and info.is_dir then
     return normalized, nil, normalized
@@ -53,11 +55,23 @@ local function resolve_folder_and_filename(path_or_dir)
   return normalized, nil, normalized
 end
 
+-- 旧目录记录随下一次正常保存迁移。新旧键并存时优先保留新记录。
+local function find_folder(db, cache_key)
+  if db[cache_key] == nil and next(db) then
+    local old_key = match_identity.legacy_directory_key(cache_key)
+    if old_key and type(db[old_key]) == "table" then
+      db[cache_key], db[old_key] = db[old_key], nil
+      return db[cache_key], true
+    end
+  end
+  return db[cache_key]
+end
+
 local function ensure_folder(db, cache_key)
   if not is_cache_key(cache_key) then
     return nil, nil
   end
-  local folder = db[cache_key]
+  local folder = find_folder(db, cache_key)
   if type(folder) ~= "table" then
     folder = {}
     db[cache_key] = folder
@@ -71,7 +85,7 @@ end
 -- 保留旧的文件名索引。同季不同目录的同名文件可能使用不同的编号方式。
 local function entry_key(folder, filename, path)
   local previous = folder.entries and folder.entries[filename]
-  if previous and previous.path and path and not utils.is_protocol(path) then
+  if previous and previous.path and path then
     local a, b = normalize_path(previous.path), normalize_path(path)
     if mp.get_property_native("platform") == "windows" then a, b = a:lower(), b:lower() end
     if a ~= b then return b end
@@ -108,143 +122,25 @@ local function derive_unique_anime_id(entries)
   return anime_id, false
 end
 
--- 加载数据库
 local function load_db()
-  local info = mp_utils.file_info(DB_PATH)
-  if not info or not info.is_file then
-    return {}
+  local data = json_store.read(DB_PATH)
+  if type(data) == "table" then return data end
+  if mp_utils.file_info(DB_PATH) then
+    mp.msg.error("缓存无法读取，保留原文件: " .. DB_PATH)
+    return nil
   end
-  
-  local file = io.open(DB_PATH, "r")
-  if not file then
-    return {}
-  end
-  
-  local content = file:read("*all")
-  file:close()
-  
-  local data = mp_utils.parse_json(content)
-  return data or {}
+  return {}
 end
 
--- 保存数据库
 local function save_db(data)
-  local file = io.open(DB_PATH, "w")
-  if not file then
-    mp.msg.error("无法打开数据库文件: " .. DB_PATH)
+  if not json_store.write(DB_PATH, data) then
+    mp.msg.error("缓存保存失败: " .. DB_PATH)
     return false
   end
-  
-  local json = mp_utils.format_json(data)
-  if not json then
-    -- 简单的JSON序列化
-    json = "{}"
-  end
-  
-  file:write(json)
-  file:close()
   return true
 end
 
--- 获取记录
-function M.get(query)
-  query = query or {}
-  if not is_cache_key(query.cache_key) then
-    return nil
-  end
-
-  local db = load_db()
-  local folder = db[query.cache_key]
-  if type(folder) ~= "table" then
-    return nil
-  end
-
-  local function record(entry)
-    if not entry then return nil end
-    folder.last_seen = os.time()
-    save_db(db)
-    return {
-      path = query.path or entry.path,
-      bgm_id = entry.bgm_id or folder.bgm_id,
-      dandanplay_id = entry.dandanplay_id,
-      inferred = entry.inferred,
-      file_episode = entry.file_episode,
-      anime_id = folder.anime_id,
-      manual = folder.manual == true,
-      manual_bgm = entry.manual_bgm == true or (entry.manual_bgm == nil
-        and folder.manual == true and folder.manual_source ~= "dandanplay"),
-    }
-  end
-
-  if query.path then
-    local _, filename = split_path(query.path)
-    if not filename or not folder.entries then return nil end
-    return record(folder.entries[entry_key(folder, filename, query.path)])
-  end
-
-  for _, entry in pairs(folder.entries or {}) do
-    if (not query.bgm_id or (entry.bgm_id or folder.bgm_id) == query.bgm_id)
-      and (not query.dandanplay_id or entry.dandanplay_id == query.dandanplay_id) then
-      return record(entry)
-    end
-  end
-end
-
--- 设置bgm_id
-function M.set_bgm_id(path, id_, cache_key, numbering, manual)
-  local db = load_db()
-  local _, filename = split_path(path)
-  if not filename then
-    return false
-  end
-  local folder = ensure_folder(db, cache_key)
-  local entry = ensure_entry(folder, filename, path)
-  if not entry then
-    return false
-  end
-  if numbering ~= nil or entry.bgm_id ~= id_ then entry.bgm_numbering = numbering or nil end
-  entry.bgm_id = id_
-  entry.manual_bgm = manual == true
-  -- 重播旧文件只更新该文件的记录，不能改写用户选择的默认条目。
-  if not folder.manual or folder.manual_source == "dandanplay" then folder.bgm_id = id_ end
-  folder.last_seen = os.time()
-  save_db(db)
-  return true
-end
-
--- 设置dandanplay_id
-function M.set_dandanplay_id(path, id_, cache_key, source, identity)
-  local db = load_db()
-  local _, filename = split_path(path)
-  if not filename then
-    return false
-  end
-  local folder = ensure_folder(db, cache_key)
-  local entry = ensure_entry(folder, filename, path)
-  if not entry then
-    return false
-  end
-  entry.dandanplay_id = id_
-  entry.inferred = source == "autoload" or nil
-  -- 推算结果和旧缓存不能成为新的编号依据。
-  local confirmed = source == "match" or source == "force"
-  entry.file_episode = confirmed and identity and identity.episode_no or nil
-  entry.numbering_key = entry.file_episode and identity.numbering_key or nil
-  if source == "force" then
-    folder.manual, folder.manual_source = true, "dandanplay"
-    entry.bgm_numbering = nil
-  end
-  folder.last_seen = os.time()
-  folder.anime_id = derive_unique_anime_id(folder.entries)
-  return save_db(db)
-end
-
-function M.get_cache_info(cache_key)
-  if not is_cache_key(cache_key) then
-    return nil
-  end
-  local db = load_db()
-  local folder = db[cache_key]
+local function cache_info(folder)
   if not folder then
     return nil
   end
@@ -259,12 +155,141 @@ function M.get_cache_info(cache_key)
   }
 end
 
+function M.get_cache_info(cache_key)
+  if not is_cache_key(cache_key) then return nil end
+  local db = load_db()
+  return db and cache_info(find_folder(db, cache_key))
+end
+
+-- 主干以裸目录为键。每个旧目录只扫描一次，按各文件自己的番名及季度恢复手选正片。
+local function restore_bindings(db, query)
+  if not query.restore_binding then return false end
+  local dir = split_path(query.path)
+  local old = dir and db[dir]
+  if not old or not old.manual or old.bindings_migrated then return false end
+  for filename, legacy in pairs(old.entries or {}) do
+    local path = legacy.path or (dir .. "/" .. filename)
+    local parent, name = split_path(path)
+    if parent == dir and name == filename then
+      local key, subject, numbering = query.restore_binding(path)
+      if key and subject and numbering then
+        local folder = ensure_folder(db, key)
+        if not folder.entries[entry_key(folder, filename, path)] then
+          local entry = ensure_entry(folder, filename, path)
+          entry.bgm_id, entry.manual_bgm, entry.bgm_numbering = subject, true, numbering
+          folder.last_seen = os.time()
+        end
+      end
+    end
+  end
+  old.bindings_migrated = true
+  return true
+end
+
+-- 单次读取同时返回文件记录和同番剧的编号依据。最近使用时间每天最多单独写一次。
+function M.get(query)
+  if not query or not is_cache_key(query.cache_key) then return nil end
+  local db = load_db()
+  if not db then return nil end
+  local restored = restore_bindings(db, query)
+  local folder, migrated = find_folder(db, query.cache_key)
+  if type(folder) ~= "table" then
+    if restored then save_db(db) end
+    return nil
+  end
+
+  local entries = folder.entries or {}
+  local entry
+  if query.path then
+    local _, filename = split_path(query.path)
+    if filename then entry = entries[entry_key(folder, filename, query.path)] end
+  else
+    for _, item in pairs(entries) do
+      if (not query.bgm_id or (item.bgm_id or folder.bgm_id) == query.bgm_id)
+        and (not query.dandanplay_id or item.dandanplay_id == query.dandanplay_id) then
+        entry = item
+        break
+      end
+    end
+  end
+
+  local now = os.time()
+  if migrated or restored or (entry and now - (folder.last_seen or 0) >= 86400) then
+    folder.last_seen = now
+    save_db(db)
+  end
+  local cache = cache_info(folder)
+  if not entry then return nil, cache end
+  return {
+    path = query.path or entry.path,
+    bgm_id = entry.bgm_id or folder.bgm_id,
+    dandanplay_id = entry.dandanplay_id,
+    inferred = entry.inferred,
+    file_episode = entry.file_episode,
+    bgm_numbering = entry.bgm_numbering,
+    anime_id = cache.anime_id,
+    manual = cache.manual,
+    manual_bgm = entry.manual_bgm == true or (entry.manual_bgm == nil and cache.manual_bgm),
+  }, cache
+end
+
+local function set_subject(folder, entry, id, numbering, manual)
+  if manual then
+    entry.dandanplay_id, entry.inferred = nil, nil
+    entry.file_episode, entry.numbering_key = nil, nil
+    folder.anime_id = derive_unique_anime_id(folder.entries)
+  end
+  entry.bgm_numbering = numbering
+  entry.bgm_id = id
+  entry.manual_bgm = manual == true
+  if not folder.manual or folder.manual_source == "dandanplay" then folder.bgm_id = id end
+end
+
+function M.set_bgm_id(path, id, cache_key, numbering, manual)
+  local db = load_db()
+  if not db then return false end
+  local _, filename = split_path(path)
+  local folder = ensure_folder(db, cache_key)
+  local entry = ensure_entry(folder, filename, path)
+  if not entry then return false end
+  set_subject(folder, entry, id, numbering, manual)
+  folder.last_seen = os.time()
+  return save_db(db)
+end
+
+-- 一次写入匹配结果和条目。手选弹弹play只替换当前文件，其他季度的绑定保留。
+function M.set_dandanplay_id(path, id_, cache_key, source, identity, bgm_id)
+  local db = load_db()
+  if not db then return false end
+  local _, filename = split_path(path)
+  local folder = ensure_folder(db, cache_key)
+  local entry = ensure_entry(folder, filename, path)
+  if not entry then return false end
+  entry.dandanplay_id = id_
+  entry.inferred = source == "autoload" or nil
+  local confirmed = source == "match" or source == "force"
+  entry.file_episode = confirmed and identity and identity.episode_no or nil
+  entry.numbering_key = entry.file_episode and identity.numbering_key or nil
+  if source == "force" then
+    if entry.bgm_numbering and folder.bgm_id == entry.bgm_id then
+      -- 撤销最后一个手选起点时，不能让原条目变成无范围限制的默认值。
+      folder.manual, folder.manual_source = nil, nil
+    end
+    entry.bgm_numbering, entry.manual_bgm = nil, false
+  end
+  if bgm_id then set_subject(folder, entry, bgm_id) end
+  folder.last_seen = os.time()
+  folder.anime_id = derive_unique_anime_id(folder.entries)
+  return save_db(db)
+end
+
 function M.set_manual_bgm_id(path_or_dir, bgm_id, cache_key)
   local id_ = tonumber(bgm_id)
   if not id_ then
     return false
   end
   local db = load_db()
+  if not db then return false end
   local _, filename, normalized_path = resolve_folder_and_filename(path_or_dir)
   local folder = ensure_folder(db, cache_key)
   if not folder then
@@ -281,61 +306,16 @@ function M.set_manual_bgm_id(path_or_dir, bgm_id, cache_key)
     entry.bgm_id, entry.bgm_numbering, entry.manual_bgm = id_, nil, true
   end
 
-  save_db(db)
-  return true
+  return save_db(db)
 end
 
--- 获取剧集信息
 function M.get_episode_info(episode_id)
-  local anime_dir = tostring(math.floor(episode_id / 10000))
-  local filename = tostring(episode_id) .. ".json"
-  local info_path = mp_utils.join_path(mp_utils.join_path(METADATA_PATH, anime_dir), filename)
-
-  local info = mp_utils.file_info(info_path)
-  if not info or not info.is_file then
-    return nil
-  end
-  
-  local file = io.open(info_path, "r")
-  if not file then
-    return nil
-  end
-  
-  local content = file:read("*all")
-  file:close()
-  
-  return mp_utils.parse_json(content)
+  return json_store.read(M.get_path(episode_id, "metadata"))
 end
 
--- 设置剧集信息
 function M.set_episode_info(episode_id, data)
-  local dir_path = mp_utils.join_path(
-    METADATA_PATH,
-    tostring(math.floor(episode_id / 10000))
-  )
-  
-  local info = mp_utils.file_info(dir_path)
-  if not info or not info.is_dir then
-    paths.ensure_dir(dir_path)
-  end
-
-  local info_path = mp_utils.join_path(dir_path, tostring(episode_id) .. ".json")
-  local file = io.open(info_path, "w")
-  if not file then
-    mp.msg.error("无法写入剧集信息: " .. info_path)
-    return false
-  end
-  
-  local json = mp_utils.format_json(data)
-  if not json then
-    json = "{}"
-  end
-  
-  file:write(json)
-  file:close()
-  return true
+  return json_store.write(M.get_path(episode_id, "metadata"), data)
 end
-
 
 -- 获取路径
 function M.get_path(episode_id, type_)
@@ -380,6 +360,7 @@ function M.prune(opts)
   local remove_missing = opts.remove_missing == true
   local max_folders = opts.max_folders or opts.max_records or 0
   local db = load_db()
+  if not db then return 0 end
   local now = os.time()
   local removed = 0
   local dirty = false

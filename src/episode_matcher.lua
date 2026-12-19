@@ -38,8 +38,7 @@ function M.autoload_id(identity, cache)
       offset = difference
     end
   end
-  -- SxxExx 已明确季内编号，其他格式首次进入新目录时先验证该版本的编号。
-  if not offset and identity.episode_format == "season" then offset = 0 end
+  -- SxxExx 也可能采用累计集数，新目录或新编号格式都必须先实际匹配。
   if not offset then return nil end
   local episode = identity.episode_no - offset
   if episode < 1 or episode >= 10000 then return nil end
@@ -67,7 +66,7 @@ end
 
 -- 同一目录可能合并了多季。按文件编号选择最近的起点，后一季的起点截断前一季。
 function M.manual_subject(identity, cache)
-  if not cache or not cache.manual_bgm then return nil end
+  if not cache then return nil end
   local n = identity.episode_no
   local selected, subject, conflict
   local scoped = false
@@ -75,8 +74,7 @@ function M.manual_subject(identity, cache)
     local mapping = entry.bgm_numbering
     if mapping and entry.bgm_id then
       local same_key = mapping.key == identity.numbering_key
-      -- 自定义偏移不能跨目录或编号格式传播，也不能覆盖起点之前的文件。
-      if same_key or (mapping.offset or 0) ~= 0 or entry.bgm_id ~= cache.bgm_id then scoped = true end
+      scoped = true
       local first = mapping.first or 1
       if same_key and n and first <= n then
         if not selected or first > (selected.first or 1) then
@@ -91,7 +89,7 @@ function M.manual_subject(identity, cache)
   if conflict then return nil, nil, true end
   if selected then return subject, selected end
   -- 多个弹弹play ID 会使默认条目不可靠，但不影响已明确选定的 Bangumi 区间。
-  if not scoped and not cache.conflict then return tonumber(cache.bgm_id) end
+  if cache.manual_bgm and not scoped and not cache.conflict then return tonumber(cache.bgm_id) end
 end
 
 function M.match_by_number(episodes, parsed_no, opts)

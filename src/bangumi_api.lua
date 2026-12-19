@@ -1,6 +1,7 @@
 local http = require "src.http"
 local mp_utils = require "mp.utils"
 local paths = require "src.paths"
+local json_store = require "src.core.json_store"
 local config = require "src.config"
 
 local M = {}
@@ -40,17 +41,7 @@ local function get_username()
     return username
   end
   
-  local username_data = {}
-  
-  local info = mp_utils.file_info(USERNAME_FILE)
-  if info and info.is_file then
-    local file = io.open(USERNAME_FILE, "r")
-    if file then
-      local content = file:read("*all")
-      file:close()
-      username_data = mp_utils.parse_json(content) or {}
-    end
-  end
+  local username_data = json_store.read(USERNAME_FILE) or {}
   
   local access_token = config.config.access_token
   if not access_token then
@@ -74,11 +65,7 @@ local function get_username()
   if fetched_username then
     username = fetched_username
     username_data[access_token] = username
-    local file = io.open(USERNAME_FILE, "w")
-    if file then
-      file:write(mp_utils.format_json(username_data) or "{}")
-      file:close()
-    end
+    json_store.write(USERNAME_FILE, username_data)
     return username
   end
   

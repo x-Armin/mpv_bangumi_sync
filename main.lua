@@ -413,7 +413,6 @@ local function init(episode_id, opts)
     force_refresh = force_refresh,
     source = source,
     remote_url = network_file_mode and current_path or nil,
-    remote_path_key = network_file_mode and utils.stable_url_key(current_path) or nil,
   }).async {
     resp = function(result)
       if result and result.status == "select_subject" then
@@ -634,7 +633,7 @@ local function update_local_episode_status(context, episode_item, status)
     return true
   end
   episode_item.type = status
-  return json_store.write(context.episodes_path, context.episodes_data, {atomic = true})
+  return json_store.write(context.episodes_path, context.episodes_data)
 end
 
 local function refresh_current_ep_context(force_refresh)
@@ -917,7 +916,7 @@ mp.register_script_message("bgm-open-episode-list", function()
     elseif episodes then
       context.episodes_data = episodes
       if context.episodes_path then
-        json_store.write(context.episodes_path, episodes, {atomic = true})
+        json_store.write(context.episodes_path, episodes)
       end
     end
     state = get_info_menu_state()

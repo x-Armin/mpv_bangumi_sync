@@ -16,6 +16,9 @@ end
 local function normalize(text)
   return text:gsub("【", "["):gsub("】", "]"):gsub("（", "("):gsub("）", ")")
     :gsub("　", " "):gsub(" ", " "):gsub("_", " ")
+    -- 先剔除校验码和音频标记，避免将 E5ABCDEF、AC-3 当成集数。
+    :gsub("[%[%(]%s*%x%x%x%x%x%x%x%x%s*[%]%)]", " ")
+    :gsub("%f[%w]([Ee]?[Aa][Cc])%-(3)%f[%W]", "%1%2")
     :gsub("%f[%w]([hH])%.(26[45])%f[%W]", "%1%2")
     :gsub("([%a%-]+3?)%s*%d%.%d%f[%D]", function(codec)
       local name = codec:lower():gsub("%-", "")
@@ -39,8 +42,8 @@ local function extract_markers(text, info)
   text = text:gsub("[sS](%d+)[%.%-%s:]*[eE][pP]?%s*(%d+)", season_episode)
     :gsub("%f[%d](%d%d?)%s*[xX]%s*(%d+)%f[%D]", season_episode)
     :gsub("%f[%w][sS](%d+)%f[%W]", season)
+    :gsub("%f[%w](%d+)[nNrRsStT][dDhHtT][%.%s]+[sS][eE][aA][sS][oO][nN]%f[%W]", season)
     :gsub("%f[%w][sS][eE][aA][sS][oO][nN][%.%s]*(%d+)%f[%D]", season)
-    :gsub("%f[%w](%d+)[nrdsth]+[%.%s]+[sS][eE][aA][sS][oO][nN]%f[%W]", season)
     :gsub("%f[%w][pP][aA][rR][tT][%.%s%-]*(%d+)%f[%D]", part)
     :gsub("%f[%w][pP][tT][%.%s%-]*(%d+)%f[%D]", part)
 
@@ -68,7 +71,8 @@ local function is_special(text)
 end
 
 local function is_range_or_fraction(text)
-  return text:find("%d+%.%d+%f[%D]")
+  return text:find("%d+%.%d+$") or text:find("%d+%.%d+[%s%p]")
+    or text:find("%d+%.%d+话") or text:find("%d+%.%d+話") or text:find("%d+%.%d+集")
     or text:find("[eE]%d+%s*[eE][pP]?%d+")
     or text:find("%d+%s*[%-%+~&]%s*[eE]?[pP]?%d+")
     or text:find("%d+%s*～%s*%d+")
@@ -76,7 +80,9 @@ end
 
 local function clean_title(text)
   local parts = {}
-  for token in text:gsub("[%.%[%]%(%)]+", " "):gmatch("%S+") do
+  -- 番名内部的小数点有意义，例如 2.5次元的诱惑。
+  text = text:gsub("(%d)%.(%d)", "%1．%2"):gsub("[%.%[%]%(%)]+", " "):gsub("．", ".")
+  for token in text:gmatch("%S+") do
     if not utils.is_noise_token(token) then parts[#parts + 1] = token end
   end
   return trim(table.concat(parts, " "):gsub("[%s%-#]+$", ""))
@@ -98,11 +104,18 @@ local function wrapped_title(prefix, info)
   return candidates[2] or candidates[1] or ""
 end
 
+local BRACKET_EPISODE = "[%[%(]%s*(%d+)[vV]?%d*%s*[%]%)]"
+local EXPLICIT_EPISODE = "%f[%w][eE][pP]?%s*(%d+)[vV]?%d*%f[%W]"
+
 local function extract_episode(text, info)
   local function capture(start, number, format)
     local n = tonumber(number)
     if n > 0 and n < 10000 and (format ~= "plain" or n <= 500) then
       info.episode_no, info.episode_format = n, format
+      -- 显式集数仍可用于显示。其他标记与之冲突时仅匹配当前文件。
+      for other in text:gmatch(BRACKET_EPISODE) do
+        if tonumber(other) ~= n then info.conflict = true end
+      end
     else
       info.unsafe = true
     end
@@ -110,8 +123,11 @@ local function extract_episode(text, info)
   end
 
   -- 明确的 E/EP 和第 N 话优先于方括号及尾部裸数字。
-  local start, _, number = text:find("%f[%w][eE][pP]?%s*(%d+)")
-  if start then return capture(start, number, info.season_episode and "season" or "explicit") end
+  local start, finish, number = text:find(EXPLICIT_EPISODE)
+  if start then
+    if text:find(EXPLICIT_EPISODE, finish + 1) then info.unsafe = true end
+    return capture(start, number, info.season_episode and "season" or "explicit")
+  end
   for _, word in ipairs({"话", "話", "集", "回"}) do
     start, _, number = text:find("第%s*(%d+)%s*" .. word)
     if not start then start, _, number = text:find("%f[%d](%d+)%s*" .. word) end
@@ -122,8 +138,7 @@ local function extract_episode(text, info)
   local untagged = text:gsub("%b[]", mask):gsub("%b()", mask)
   start, _, number = untagged:find("[%-#]%s*(%d+)[vV]?%d*%f[%W]")
   if start then return capture(start, number, "plain") end
-  local bracketed = text:gsub("%([Ee][Nn][Dd]%)", mask)
-  start, _, number = bracketed:find("[%[%(]%s*(%d+)[vV]?%d*%s*[%]%)]")
+  start, _, number = text:find(BRACKET_EPISODE)
   if start then return capture(start, number, "bracket") end
   -- 遮盖标签时保留字节位置，从原文截取标题，避免裸数字前的括号番名丢失。
   untagged = untagged:gsub("[^%s%.]+", function(token)
@@ -143,7 +158,9 @@ function M.parse(name, is_directory)
   text = extract_markers(text, info)
   if not is_directory then
     info.unsafe = (special or is_range_or_fraction(text)) and true or nil
-    if info.unsafe then text = text:gsub("(%d+)[%.~+&]%d+", "%1") end
+    if info.unsafe then
+      text = text:gsub("(%d+)[%.~+&]%d+", "%1"):gsub("([Ee]%d+)[Ee][Pp]?%d+", "%1")
+    end
     text = extract_episode(text, info)
     if info.unsafe then info.episode_no, info.episode_format = nil, nil end
   elseif special then
@@ -151,10 +168,15 @@ function M.parse(name, is_directory)
   end
 
   local title = clean_title(text:gsub("%b[]", " "):gsub("%b()", " "))
+  -- 同一目录的不同发布组可能分别使用季内编号和累计编号。
+  if not is_directory and title ~= "" then
+    local release = text:match("^%s*%[([^%]]+)%]")
+    info.release = utils.normalize_cache_title(release)
+  end
   if title == "" and not special then
     title = wrapped_title(text, info)
   end
-  local normalized = utils.normalize_search_title(title)
+  local normalized = utils.normalize_cache_title(title)
   if normalized and not normalized:match("^%d+$") then
     info.title, info.normalized_title = title, normalized
   end

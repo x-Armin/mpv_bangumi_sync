@@ -21,6 +21,7 @@ local function get_windows_fs()
       int cbMultiByte, uint16_t* lpWideCharStr, int cchWideChar);
     BOOL CreateDirectoryW(const uint16_t* lpPathName, void* lpSecurityAttributes);
     BOOL DeleteFileW(const uint16_t* lpFileName);
+    BOOL MoveFileExW(const uint16_t* src, const uint16_t* dst, unsigned long flags);
     BOOL RemoveDirectoryW(const uint16_t* lpPathName);
     unsigned long GetLastError(void);
   ]]
@@ -48,6 +49,19 @@ local function utf8_to_wide(text)
     return nil
   end
   return buffer
+end
+
+-- 临时文件和目标在同一目录。替换失败时保留原文件。
+function M.replace_file(src, dst)
+  if mp.get_property_native("platform") == "windows" then
+    local fs = get_windows_fs()
+    if fs then
+      local from = utf8_to_wide(src:gsub("/", "\\"))
+      local to = utf8_to_wide(dst:gsub("/", "\\"))
+      return from and to and fs.kernel32.MoveFileExW(from, to, 1) ~= 0
+    end
+  end
+  return os.rename(src, dst)
 end
 
 local function create_windows_dir(path)
