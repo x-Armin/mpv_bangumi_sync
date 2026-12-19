@@ -1,4 +1,3 @@
-local task = require "src.core.task"
 local title_guess = require "src.title_guess"
 local stream_data = require "src.stream_data"
 local episode_cache = require "src.services.episode_cache"
@@ -334,7 +333,7 @@ local function build_context(title_info, bgm_id, bgm_source, subject, opts)
   }
 end
 
-local function sync_context_execute(opts)
+function M.sync_context(opts)
   opts = opts or {}
   local binding = manual_binding.get()
   opts.manual_binding = binding
@@ -380,12 +379,7 @@ local function sync_context_execute(opts)
     }
   end
 
-  local result = build_context(title_info, bgm_id, bgm_source, subject, opts)
-  return result
-end
-
-function M.sync_context(opts)
-  return task.operation(function() return sync_context_execute(opts) end)
+  return build_context(title_info, bgm_id, bgm_source, subject, opts)
 end
 
 function M.bind_current_subject(bgm_id)
@@ -399,10 +393,6 @@ function M.bind_current_subject(bgm_id)
     return false, "SaveFailed"
   end
   return true, nil
-end
-
-function M.get_current_title_info()
-  return title_guess.get_current_title_info()
 end
 
 return M

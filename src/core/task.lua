@@ -60,14 +60,6 @@ function M.run(work, callbacks)
   end
 end
 
--- 服务只定义一份流程。execute 在已有任务内复用，async 是事件入口。
-function M.operation(work)
-  return {
-    execute = work,
-    async = function(callbacks) return M.run(work, callbacks) end,
-  }
-end
-
 -- 同一位置只保留最近一次读取，彼此独立的菜单不互相取消。
 function M.slot()
   local cancel
@@ -76,9 +68,9 @@ function M.slot()
     if cancel then cancel() end
     cancel = nil
   end
-  function slot.start(operation, callbacks)
+  function slot.start(work, callbacks)
     slot.cancel()
-    cancel = operation.async(callbacks)
+    cancel = M.run(work, callbacks)
   end
   return slot
 end

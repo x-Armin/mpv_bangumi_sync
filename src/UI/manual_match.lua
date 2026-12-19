@@ -35,10 +35,8 @@ local function prompt(show, opts)
 end
 
 local function search_subjects(query)
-  return task.operation(function()
-    local res = bangumi_api.search_subjects(query)
-    if res.status_code == 200 and type(res.body.data) == "table" then return res.body.data end
-  end)
+  local res = bangumi_api.search_subjects(query)
+  if res.status_code == 200 and type(res.body.data) == "table" then return res.body.data end
 end
 
 local function select_bgm_episode(session, episode_id)
@@ -121,10 +119,10 @@ local function open_bgm_episode_selection(subject_id, title)
       })
     end
   end
-  search.start(task.operation(function()
+  search.start(function()
     local res = bangumi_api.get_subject_episodes(subject_id)
     if res.status_code == 200 and type(res.body.data) == "table" then return res.body.data end
-  end), {resp = show_episodes, err = function() show_episodes(nil) end})
+  end, {resp = show_episodes, err = function() show_episodes(nil) end})
 end
 
 mp.register_script_message("bgm-open-search-from-info", function()
@@ -182,8 +180,8 @@ local function search_menu(query, bangumi)
   end
 
   update({ui_menu.format_menu_item("加载中...")}, "正在加载搜索结果...")
-  local operation = bangumi and search_subjects(query) or dandanplay_service.dandanplay_search(query)
-  search.start(operation, {
+  local find = bangumi and search_subjects or dandanplay_service.dandanplay_search
+  search.start(function() return find(query) end, {
     resp = function(data)
       local items = {}
       for i, item in ipairs(data) do
@@ -238,7 +236,7 @@ mp.register_script_message("bgm-search-episodes", function(anime_title, anime_id
     items = { ui_menu.format_menu_item("加载中...") },
   })
 
-  search.start(dandanplay_service.get_dandanplay_episodes(anime_id), {
+  search.start(function() return dandanplay_service.get_dandanplay_episodes(anime_id) end, {
     resp = function(data)
       local items = {}
       for i, item in ipairs(data or {}) do
@@ -309,7 +307,7 @@ mp.register_script_message("manual-match", function()
       mp.msg.error "无效的番剧ID"
       return
     end
-    search.start(dandanplay_service.get_dandanplay_episodes(anime_id), {
+    search.start(function() return dandanplay_service.get_dandanplay_episodes(anime_id) end, {
       resp = function(data)
         if not data or #data == 0 then
           mp.msg.error "没有找到匹配的剧集"
@@ -400,7 +398,7 @@ mp.register_script_message("manual-match", function()
     prompt(input.get, {
       prompt = "请输入番剧名：",
       submit = function(text)
-        search.start(dandanplay_service.dandanplay_search(text), {
+        search.start(function() return dandanplay_service.dandanplay_search(text) end, {
           resp = function(data)
             select_anime(data)
           end,
@@ -421,7 +419,7 @@ mp.register_script_message("manual-match", function()
       prompt = "请输入Bangumi关键词：",
       default_text = title_guess.get_default_search_query(),
       submit = function(text)
-        search.start(search_subjects(text), {
+        search.start(function() return search_subjects(text) end, {
           resp = select_bgm_subject,
           err = function() mp.osd_message("搜索Bangumi条目失败", 3) end,
         })

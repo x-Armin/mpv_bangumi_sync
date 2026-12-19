@@ -25,7 +25,7 @@ local function fail()
 end
 
 package.loaded["src.services.bangumi_service"] = {
-  update_episode = function() return task.operation(subprocess) end,
+  update_episode = subprocess,
   flush_pending = function()
     assert(completed, "退出时先前的任务尚未完成")
     if timeout_test then

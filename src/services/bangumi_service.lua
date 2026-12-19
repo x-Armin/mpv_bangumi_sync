@@ -1,11 +1,6 @@
-local task = require "src.core.task"
-local utils = require "src.utils"
-local db = require "src.db"
 local bangumi_api = require "src.bangumi_api"
-local episode_cache = require "src.services.episode_cache"
 local config = require "src.config"
 local storage_gate = require "src.core.storage_gate"
-local match_identity = require "src.match_identity"
 
 local M = {}
 
@@ -225,27 +220,6 @@ function M.flush_pending(opts)
   return results
 end
 
-local function get_current_file_path()
-  local file_path = mp.get_property("path")
-  if not file_path then
-    return nil
-  end
-  if utils.is_protocol(file_path) then
-    return utils.stable_url_key(file_path)
-  end
-  return mp.command_native({"normalize-path", file_path})
-end
-
--- 详情面板和刷新共用播放时的单集 ID，缺失时再从缓存或已解析的集数恢复。
-function M.resolve_runtime_episode_id(bgm_id, record, identity)
-  if record and not record.manual_bgm and record.dandanplay_id then
-    return record.dandanplay_id
-  end
-  if bgm_id and identity.episode_no then
-    return tonumber(bgm_id) * 10000 + identity.episode_no
-  end
-end
-
 -- 只在确认未收藏或处于想看、搁置、抛弃时更新收藏，网络失败不能视作未收藏。
 local function prepare_update(subject_id, status)
   local res = bangumi_api.get_user_collection(subject_id)
@@ -274,22 +248,8 @@ local function prepare_update(subject_id, status)
   return result
 end
 
-function M.fetch_episodes(opts, anime_info)
-  return task.operation(function()
-    if not anime_info or not anime_info.bgm_id then return nil end
-    local file_path = get_current_file_path()
-    local identity = match_identity.get_current()
-    local record = file_path and db.get({path = file_path, cache_key = identity.cache_key})
-    local id = M.resolve_runtime_episode_id(anime_info.bgm_id, record, identity)
-    if not id then return nil end
-    local episodes = episode_cache.load(id, anime_info.bgm_id, {
-      force_refresh = opts == true or (type(opts) == "table" and opts.force_refresh),
-    })
-    if episodes then return {success = true, episodes = episodes} end
-  end)
-end
-
-local function update_episode(opts)
+function M.update_episode(opts)
+  opts = opts or {}
   local batch = opts.batch == true
   local status = tonumber(opts.status) or 2
   if batch and not is_auto_mark_enabled(opts) then return {disabled = true, skipped = true} end
@@ -344,10 +304,6 @@ local function update_episode(opts)
       or collection_resp.collection_update_message,
     collection_updated = queue_result.collection_completed == true or collection_resp.collection_update_message ~= nil,
   }
-end
-
-function M.update_episode(opts)
-  return task.operation(function() return update_episode(opts or {}) end)
 end
 
 return M

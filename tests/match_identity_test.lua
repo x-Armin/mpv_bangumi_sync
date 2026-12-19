@@ -254,7 +254,11 @@ local function run()
     get_user_collection = function() return {status_code = 200, body = {type = 3}} end,
     get_subject = function(id) return {status_code = 200, body = {id = id, name = "Show A"}} end,
   }
-  package.loaded["src.video_info"] = {get_info = function(path) return {filename = path} end}
+  package.loaded["src.video_info"] = {
+    get_info = function(path) return {filename = path} end,
+    get_url_filename = function() return "play.mp4" end,
+    get_url_info = function() return {filename = "play.mp4"} end,
+  }
   local match_calls, match_id = 0, 1010001
   package.loaded["src.dandanplay_api"] = {
     match = function()
@@ -273,7 +277,7 @@ local function run()
   local sync = require "src.services.sync_context"
   local function execute(path, opts)
     current(path)
-    local result = sync.sync_context(opts or {}).execute()
+    local result = sync.sync_context(opts or {})
     check(result.status == "ok", path .. ": " .. mp_utils.format_json(result))
     return result.context
   end
@@ -283,8 +287,7 @@ local function run()
   check(execute(a1).episode_info.bgmEpisodeId == 200299, "manual episode must take priority")
   check(execute(a1, {force_refresh = true}).episode_info.bgmEpisodeId == 200299, "refresh lost manual episode")
   check(execute(a2).episode_info.bgmEpisodeId == 200202, "next file must inherit only the subject")
-  local service = require "src.services.bangumi_service"
-  check(service.fetch_episodes(true, {bgm_id = 2002}).execute().success,
+  check(execute(a2, {force_refresh = true}).episode_info.bgmEpisodeId == 200202,
     "refresh must read the same directory-scoped binding")
 
   reset()
@@ -408,7 +411,7 @@ local function run()
   local anchor = series .. "13.mp4"
   local manual_key = current(anchor).cache_key
   db.set_manual_bgm_id(anchor, 3003, manual_key)
-  local ambiguous = sync.sync_context({}).execute()
+  local ambiguous = sync.sync_context({})
   check(ambiguous.reason == "AmbiguousEpisodeNumber", "ambiguous episode should require a choice")
   binding.save(3003, {id = 300301, ep = 1, sort = 13, type = 0}, "Example")
   check(execute(anchor).episode_info.bgmEpisodeId == 300301, "manual binding lost")
@@ -471,7 +474,7 @@ local function run()
     return {{episodeId = 1010001}, {episodeId = 2020001}}
   end
   current(series .. "37.mp4")
-  check(sync.sync_context({}).execute().status == "select", "手动选过 Bangumi 不应自动选中旧的弹弹play候选")
+  check(sync.sync_context({}).status == "select", "手动选过 Bangumi 不应自动选中旧的弹弹play候选")
   dandanplay.match = original_match
   match_id = 2020001
   check(execute(series .. "37.mp4").episode_id == 2020001 and match_calls == 2, "越界时未重新匹配")
@@ -521,7 +524,7 @@ local function run()
   local function remote(url, ep)
     match_id = 1010000 + ep
     current(url, "Example S02E0" .. ep)
-    local r = sync.sync_context({remote_url = url, remote_video_info = {filename = "play.mp4"}}).execute()
+    local r = sync.sync_context({remote_url = url})
     check(r.context and r.context.episode_id == match_id, "同名网络文件串集 " .. ep)
     local state = require("src.services.episode_status").compute(r.context.episode_info, r.context.episodes)
     check(state.bgm_episode_id == 200200 + ep, "网络视频最终点格子目标不正确")

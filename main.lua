@@ -351,30 +351,23 @@ local function init(episode_id, opts)
     mp.osd_message("清除旧的单集绑定失败，请重试", 3)
     return
   end
-  local force_refresh = opts == true or (type(opts) == "table" and opts.force_refresh)
   reset_playback()
   MatchMessage = MATCHING
   ui_info.notify_match(nil, MATCHING)
-  local source = (type(opts) == "table" and opts.source) or (episode_id and "manual" or "auto")
   local current_path = mp.get_property("path")
-  local network_mode = type(opts) == "table" and opts.network_mode or nil
-  if type(opts) == "table" and opts.stream == true then
-    network_mode = "stream"
-  end
-  if not network_mode then
-    network_mode = resolve_network_mode(current_path)
-  end
+  local network_mode = opts.network_mode or resolve_network_mode(current_path)
   CurrentNetworkMode = network_mode
   update_network_mode_text()
   local context_service = network_mode == "stream" and stream_context or sync_context
   local since = episode_cache.revision()
-  match_task.start(context_service.sync_context({
+  local match_opts = {
     episode_id = episode_id,
-    manual_bgm_id = type(opts) == "table" and opts.manual_bgm_id or nil,
-    force_refresh = force_refresh,
-    source = source,
+    manual_bgm_id = opts.manual_bgm_id,
+    force_refresh = opts.force_refresh,
+    source = opts.source or (episode_id and "manual" or "auto"),
     remote_url = network_mode == "file" and current_path or nil,
-  }), {
+  }
+  match_task.start(function() return context_service.sync_context(match_opts) end, {
     resp = function(result)
       if result.status == "select_subject" then
         MatchMessage = "流媒体未绑定 Bangumi 条目，请手动匹配"
@@ -463,11 +456,11 @@ local function refresh_episodes()
     return
   end
   local info = context.episode_info
-  refresh_task.start(task.operation(function()
+  refresh_task.start(function()
     return episode_cache.load(context.episode_id, context.bgm_id, {
       force_refresh = true, all_types = info and info.manualEpisode,
     })
-  end), {
+  end, {
     resp = function(episodes)
       update_episode_status_from_cache(episodes)
       reconcile_update_timer()

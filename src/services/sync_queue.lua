@@ -19,20 +19,21 @@ local function run_next()
     table.remove(queue, 1)
     run_next()
   end
-  job.operation.async({resp = finish, err = function() finish(nil) end})
+  task.run(job.work, {resp = finish, err = function() finish(nil) end})
 end
 
-local function enqueue(operation, done)
-  queue[#queue + 1] = {operation = operation, done = done}
+local function enqueue(work, done)
+  queue[#queue + 1] = {work = work, done = done}
   if #queue == 1 then run_next() end
 end
 
 function M.update(opts, done)
-  if not closing then enqueue(service.update_episode(opts), done) end
+  if closing then return end
+  enqueue(function() return service.update_episode(opts) end, done)
 end
 
 function M.flush(opts)
-  enqueue(task.operation(function() return service.flush_pending(opts) end), function(results)
+  enqueue(function() return service.flush_pending(opts) end, function(results)
     local count = 0
     for _, result in ipairs(results or {}) do
       count = count + result.count

@@ -1,10 +1,10 @@
-local task = require "src.core.task"
 local utils = require "src.utils"
 local mp_utils = require "mp.utils"
 local db = require "src.db"
 local bangumi_api = require "src.bangumi_api"
 local dandanplay_api = require "src.dandanplay_api"
 local video_info = require "src.video_info"
+local episode_cache = require "src.services.episode_cache"
 local json_store = require "src.core.json_store"
 local storage_gate = require "src.core.storage_gate"
 local episode_matcher = require "src.episode_matcher"
@@ -14,7 +14,6 @@ local match_identity = require "src.match_identity"
 local M = {}
 
 local INFO_CACHE_MAX_AGE = 3600 * 24
-local get_user_episodes_cached = require("src.services.episode_cache").load
 
 local function first_non_empty(...)
   for i = 1, select("#", ...) do
@@ -106,24 +105,17 @@ local function get_anime_info_cached(episode_id, anime_id, opts)
   return nil
 end
 
--- 构造episode match
-local function construct_episode_match(episode_id, opts)
-  local anime_id = math.floor(episode_id / 10000)
-  local anime_info = get_anime_info_cached(episode_id, anime_id, opts)
-  local episode_info = build_episode_info_from_anime(anime_info, episode_id)
-  if not episode_info then
-    mp.msg.error("无法获取anime信息以构造episode match")
-    return nil
+-- 只有确实需要弹弹play匹配时才下载远端文件头。
+local function get_match_info(video)
+  local info
+  if video.is_remote_file then
+    info = video_info.get_url_info(video.remote_url)
+  else
+    info = video_info.get_info(video.file_path)
   end
-  return episode_info
-end
-
--- 获取匹配信息
-local function get_match_info(video_path, prepared_info)
-  local info = prepared_info or video_info.get_info(video_path)
   if not info then
     mp.msg.verbose("match: video_info not available")
-    mp.msg.error("无法获取视频信息: " .. video_path)
+    mp.msg.error("无法获取视频信息: " .. video.file_path)
     return {}
   end
   
@@ -334,24 +326,14 @@ local function bangumi_binding_process(anime_info, episode_id)
   return nil
 end
 
--- 归一化 sync_context 入参，统一兼容 boolean 和 table 两种调用方式。
--- 返回 sync_opts 表，包含刷新、来源、远端文件和 episodes 加载开关。
 local function sync_opts_normalize(opts)
   opts = opts or {}
-  local is_table = type(opts) == "table"
-  local source = is_table and opts.source or nil
-  local force_refresh = opts == true or (is_table and opts.force_refresh)
-
   return {
-    force_refresh = force_refresh,
-    force_episode_id = is_table and opts.episode_id or nil,
-    force_manual_bgm_id = is_table and tonumber(opts.manual_bgm_id) or nil,
-    source = source,
-    ensure_episodes = not is_table or opts.ensure_episodes ~= false,
-    refresh = force_refresh or source == "manual" or source == "manual_bgm",
-    remote_url = is_table and opts.remote_url or nil,
-    remote_path_key = is_table and opts.remote_path_key or nil,
-    remote_video_info = is_table and opts.remote_video_info or nil,
+    force_episode_id = opts.episode_id,
+    force_manual_bgm_id = tonumber(opts.manual_bgm_id),
+    source = opts.source,
+    refresh = opts.force_refresh or opts.source == "manual" or opts.source == "manual_bgm",
+    remote_url = opts.remote_url,
   }
 end
 
@@ -359,15 +341,8 @@ end
 -- 成功返回 status=ok 的 video_source；失败返回 VideoPathError。
 local function video_source_process(sync_opts)
   local remote_url = sync_opts.remote_url
-  local remote_video_info = sync_opts.remote_video_info
-  local is_remote_file = remote_url ~= nil or remote_video_info ~= nil
-  local file_path
-  if is_remote_file then
-    remote_url = remote_url or mp.get_property("path")
-    file_path = utils.stable_url_key(remote_url) or sync_opts.remote_path_key
-  else
-    file_path = get_current_file_path()
-  end
+  local is_remote_file = remote_url ~= nil
+  local file_path = is_remote_file and utils.stable_url_key(remote_url) or get_current_file_path()
 
   if not is_remote_file then
     local file_info = file_path and mp_utils.file_info(file_path) or nil
@@ -394,8 +369,7 @@ local function video_source_process(sync_opts)
     }
   end
 
-  local filename = is_remote_file and ((remote_video_info and remote_video_info.filename)
-    or video_info.get_url_filename(remote_url)) or file_path:match("([^/\\]+)$")
+  local filename = is_remote_file and video_info.get_url_filename(remote_url) or file_path:match("([^/\\]+)$")
   local identity = is_remote_file and match_identity.get_current()
     or match_identity.for_local_path(file_path, storage_config.matched_storage)
   local cache_key = identity.cache_key
@@ -411,7 +385,6 @@ local function video_source_process(sync_opts)
     identity = identity,
     storage_config = storage_config,
     remote_url = remote_url,
-    remote_video_info = remote_video_info,
     is_remote_file = is_remote_file,
   }
 end
@@ -507,7 +480,7 @@ local function manual_bangumi_context_process(sync_opts, video_source, sync_stat
 
   if numbering then episode_no = episode_no - (numbering.offset or 0) end
   local runtime_episode_id = manual_bgm_id * 10000 + (binding and 0 or episode_no)
-  local episodes = get_user_episodes_cached(runtime_episode_id, manual_bgm_id, {
+  local episodes = episode_cache.load(runtime_episode_id, manual_bgm_id, {
     force_refresh = sync_opts.refresh, all_types = binding ~= nil,
   })
   if not episodes or not episodes.data then
@@ -652,12 +625,7 @@ local function dandanplay_context_process(sync_opts, video_source, sync_state)
   end
 
   if not episode_id then
-    -- 只有确实需要弹弹play匹配时才下载远端文件头，缓存命中和手动绑定直接跳过。
-    local info = video_source.remote_video_info
-    if video_source.is_remote_file and not info then
-      info = video_info.get_url_info(video_source.remote_url)
-    end
-    local matches = get_match_info(video_source.file_path, info)
+    local matches = get_match_info(video_source)
     mp.msg.verbose("sync_context: 匹配候选数=" .. tostring(#matches))
     if #matches > 1 then
       -- 已无法可靠推算集数时，也不能用另一个目录或季度的手选结果替用户决定。
@@ -760,11 +728,8 @@ local function bangumi_context_process(sync_opts, episode_id, anime_info)
     }
   end
 
-  local episodes = nil
-  if sync_opts.ensure_episodes then
-    episodes = get_user_episodes_cached(episode_id, bgm_id, {force_refresh = sync_opts.refresh})
-    mp.msg.verbose("sync_context: episodes 已加载=" .. tostring(episodes ~= nil))
-  end
+  local episodes = episode_cache.load(episode_id, bgm_id, {force_refresh = sync_opts.refresh})
+  mp.msg.verbose("sync_context: episodes 已加载=" .. tostring(episodes ~= nil))
 
   return {
     status = "ok",
@@ -789,15 +754,13 @@ local function save_match(video, record, result, bgm_id)
 end
 
 -- sync_context 主编排函数，按来源、状态、匹配、Bangumi 的顺序串联各阶段。
--- 返回 status=ok/select/error，保持 M.sync_context 和 M.match 的对外契约。
-local function sync_context_execute(opts)
+function M.sync_context(opts)
   local sync_opts = sync_opts_normalize(opts)
   mp.msg.verbose(
     string.format(
-      "sync_context: 开始 source=%s force_refresh=%s ensure_episodes=%s force_episode_id=%s",
+      "sync_context: 开始 source=%s refresh=%s force_episode_id=%s",
       tostring(sync_opts.source),
-      tostring(sync_opts.force_refresh == true),
-      tostring(sync_opts.ensure_episodes),
+      tostring(sync_opts.refresh == true),
       tostring(sync_opts.force_episode_id)
     )
   )
@@ -857,32 +820,7 @@ local function sync_context_execute(opts)
     bangumi_result.episodes
   )
 end
-function M.sync_context(opts)
-  return task.operation(function() return sync_context_execute(opts) end)
-end
 
--- 匹配视频（force_id可选）
-function M.match(force_id)
-  local opts = {
-    episode_id = force_id,
-    ensure_episodes = false,
-    source = force_id and "manual" or "auto",
-  }
-
-  return task.operation(function()
-    local result = sync_context_execute(opts)
-    if result and result.status == "select" then
-      return {info = result.info, matches = result.matches}
-    end
-    if result and result.status == "ok" and result.context and result.context.episode_info then
-      local info = result.context.episode_info
-      return {info = info, desc = info.animeTitle .. " " .. info.episodeTitle}
-    end
-  end)
-end
-
-M.construct_episode_match = construct_episode_match
 M.get_anime_info_cached = get_anime_info_cached
-M.get_user_episodes_cached = get_user_episodes_cached
 
 return M

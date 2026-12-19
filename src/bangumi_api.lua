@@ -93,7 +93,6 @@ function M.get(uri, params) return request("GET", uri, params) end
 function M.post(uri, data) return request("POST", uri, data) end
 function M.put(uri, data) return request("PUT", uri, data) end
 function M.patch(uri, data, opts) return request("PATCH", uri, data, opts) end
-function M.delete(uri) return request("DELETE", uri) end
 
 -- 获取用户收藏
 function M.get_user_collection(subject_id)
@@ -170,11 +169,6 @@ function M.get_user_episodes_async(subject_id, callback, opts)
   end, {resp = callback, err = function() callback(nil) end})
 end
 
--- 获取剧集状态
-function M.get_episode_status(episode_id)
-  return M.get(string.format("/v0/users/-/collections/-/episodes/%d", episode_id))
-end
-
 -- 更新剧集状态
 function M.update_episode_status(episode_id, status)
   status = status or 2
@@ -226,11 +220,6 @@ function M.get_subject(subject_id)
     return {status_code = 400, body = {error = "invalid subject_id"}}
   end
   return M.get(string.format("/v0/subjects/%d", subject_id))
-end
-
--- 获取用户名（延迟初始化）
-function M.get_username()
-  return get_username()
 end
 
 return M
