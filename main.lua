@@ -816,14 +816,19 @@ apply_auto_mark_mode({force_log = true})
 mp.register_event("file-loaded", function()
   PendingBgmEpisodes = nil
   NetworkModeOverride = nil
-  apply_auto_mark_mode()
   local path = mp.get_property "path"
   local network_mode = resolve_network_mode(path)
+  if network_mode == "stream" and not Options.enable_stream_match then
+    -- 跳过 init 时也要清除上一集的状态和计时器，再刷新当前视频的菜单。
+    reset_globals()
+    CurrentNetworkMode = network_mode
+    update_network_mode_text()
+    apply_auto_mark_mode()
+    mp.msg.verbose("流媒体自动匹配已禁用，跳过初始化")
+    return
+  end
+  apply_auto_mark_mode()
   if network_mode then
-    if network_mode == "stream" and not Options.enable_stream_match then
-      mp.msg.verbose("stream match disabled, skip network playback: ", path)
-      return
-    end
     mp.msg.verbose("Initializing network playback:", path, "mode:", network_mode)
     init(nil, { network_mode = network_mode })
     return

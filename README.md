@@ -124,7 +124,7 @@ network_file_hosts=
 - `bangumi_api`：Bangumi API URL，可设置为镜像或兼容 API 地址。必须使用完整 URL，例如 `https://api.bgm.tv`。**请自行确认 API URL 的安全性；因使用第三方 API URL 产生的问题，本插件不负责**
 - `bgm_proxy`：Bangumi API 代理，留空表示不使用代理。该代理不影响弹弹play API。
 - `bgm_proxy_skip_cert_verify`：配置 Bangumi API 代理后是否跳过 TLS 证书验证，默认 `no`，仅在 `bgm_proxy` 非空时生效。只应在使用可信代理但频繁报TLS证书校验失败时开启；**开启后可能导致中间人攻击风险，请勿在不可信网络或不可信代理中使用**。
-- `enable_stream_match`：默认 `yes`。设为 `no` 后，禁用流媒体（网络播放）匹配
+- `enable_stream_match`：默认 `yes`。设为 `no` 后，加载流媒体时跳过自动匹配，仍可手动搜索、绑定单集或切换匹配模式。本地视频和按完整文件处理的网络视频不受影响。修改配置文件后请重启 mpv。
 - `network_file_hosts`：网络 URL 完整文件域名/IP 列表，使用英文逗号分隔。命中的 host 会按完整视频文件处理。
 
 代理示例：
@@ -167,7 +167,7 @@ command:info:script-message open-bangumi-info?番剧信息
 
 ### 网络视频播放
 
-播放网络 URL 时，插件会自动初始化番剧匹配流程，并按 URL 类型选择匹配模式。
+播放网络 URL 时，插件会按 URL 类型选择匹配模式。设置 `enable_stream_match=no` 可跳过流媒体的自动匹配。
 
 - 完整文件：适用于 WebDAV、直链视频等场景。插件会通过视频文件后缀或 `network_file_hosts` 判断，读取网络文件前 16MB 计算 hash，再使用弹弹play匹配番剧和剧集。
 - 流媒体：适用于普通在线播放源。插件会从 mpv metadata、播放列表标题、media-title、URL 等信息中推断标题，并使用 Bangumi 搜索和手动绑定流程。
