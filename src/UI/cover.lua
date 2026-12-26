@@ -167,7 +167,7 @@ function M.create(opts)
         local aid = anime_id_of(data)
         if not url or not aid then
             self.anime_id, self.url, self.path = nil, nil, nil
-            self.failed, self.loading = false, false
+            self.loading, self.failed = false, false
             return
         end
 
@@ -252,7 +252,9 @@ function M.create(opts)
             return
         end
         ass.push_rect(A, x, y, M.W, M.H, 10, "20242F", "00", ass.C.line, "50", 1)
-        if self.failed then
+        if not self.url then
+            ass.push_text(A, x + M.W / 2, y + M.H / 2, "暂无封面", 18, ass.C.faint, { align = 5 })
+        elseif self.failed then
             ass.push_text(A, x + M.W / 2, y + M.H / 2 - 14, "封面加载失败", 18, ass.C.faint, { align = 5 })
             ass.push_text(A, x + M.W / 2, y + M.H / 2 + 16, "点击重试", 16, ass.C.accent, { align = 5 })
             ass.add_btn(buttons, x, y, M.W, M.H, "cover", "retry")

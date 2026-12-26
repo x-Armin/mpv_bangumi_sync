@@ -2,7 +2,7 @@ local opt = require "mp.options"
 
 local DEFAULT_BANGUMI_API = "https://api.bgm.tv"
 
-Options = {
+local Options = {
   -- 数据目录路径。留空使用默认: <mpv配置目录>/script-data/mpv_bangumi_sync
   -- 支持绝对路径；相对路径相对于 mpv 配置目录解析。脚本启动时读取。
   data_path = "",

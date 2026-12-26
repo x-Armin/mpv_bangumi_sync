@@ -8,8 +8,7 @@
 --         左键: 页签 / 翻页 / 链接 / ✕ / 封面重试
 -- 脚本消息: script-message [to] bgm-info-panel show [番剧ID] | hide | toggle
 --           (兼容旧消息名 bangumi-info)
--- 集成接口: M.notify_match(animeId, episodeId) — 由 main.lua 在同步成功后推送,
---           绕过文件名数字猜测直接精确定位当前集。
+-- main.lua 在匹配开始、完成和切集时推送状态。
 
 local mp = require "mp"
 local msg = require "mp.msg"
@@ -46,7 +45,8 @@ local buttons = {}
 local hover_name = ""
 local bound_keys = {}
 
-local current = { anime_id = nil, episode_id = nil } -- M.notify_match 推送
+local current, match_message, dismissed = nil, nil, false
+local panel_message
 
 local W, H, PW, PH, PX, PY, CT, CB
 
@@ -196,21 +196,31 @@ local function load_info(anime_id)
     return data
 end
 
--- 0) 同步模块推送的精确匹配
+-- 复用本次匹配，流媒体和手动单集不一定有独立的元数据文件。
 local function try_bridge()
-    if not (current.anime_id and current.episode_id) then return false end
-    local root = metadata_root()
-    local ep = read_json(fmt("%s/%s/%s.json", root, current.anime_id, current.episode_id))
-    local info = load_info(current.anime_id)
-    if not info and not ep then return false end
-    data = info or ep
+    if not current then return false end
+    cur_ep = current.episode_info
     cur_ep_id = tonumber(current.episode_id)
-    if ep then
-        cur_ep = find_ep(cur_ep_id) or ep
-    else
-        cur_ep = find_ep(cur_ep_id)
+    data = normalize_info(current.subject or current.anime_info)
+    if not data then return false end
+    if not data.animeTitle then data.animeTitle = cur_ep and cur_ep.animeTitle end
+    if not data.episodes and current.episodes then
+        -- 显示用单集列表不回写匹配结果，避免与弹弹play的 ID 混用。
+        local display = {}
+        for key, value in pairs(data) do display[key] = value end
+        data = display
+        data.episodes = {}
+        for _, item in ipairs(current.episodes.data or {}) do
+            local ep = item.episode
+            if ep then
+                data.episodes[#data.episodes + 1] = {
+                    episodeId = ep.id, episodeTitle = ep.name_cn ~= "" and ep.name_cn or ep.name,
+                }
+            end
+        end
+        cur_ep_id = cur_ep and tonumber(cur_ep.bgmEpisodeId)
     end
-    return data ~= nil
+    return true
 end
 
 local function load_for_current()
@@ -645,17 +655,21 @@ render = function()
     ass.push_dim(A, o.dim_alpha, W, H)
     ass.push_rect(A, PX, PY, PW, PH, 22, C.panel, "10", C.panel_ln, "50", 1)
     push_header(A)
-    push_subtitle(A)
-    push_infobar(A)
-    push_tabbar(A)
-    if tab == 1 then render_overview(A)
-    elseif tab == 2 then render_more(A)
-    elseif tab == 3 then render_staff(A)
-    else render_episodes(A) end
-    ass.push_text(A, W / 2, PY + PH - 34,
-        "ESC 退出 · ← / → 切换页签 · 滚轮: 切页签 / 剧集页翻页"
-        .. " · 可点击: 页签 / 翻页 / 链接 / ×",
-        17, C.faint, { align = 5 })
+    if panel_message then
+        ass.push_text(A, W / 2, H / 2, panel_message, 26, C.sub, { align = 5 })
+    else
+        push_subtitle(A)
+        push_infobar(A)
+        push_tabbar(A)
+        if tab == 1 then render_overview(A)
+        elseif tab == 2 then render_more(A)
+        elseif tab == 3 then render_staff(A)
+        else render_episodes(A) end
+        ass.push_text(A, W / 2, PY + PH - 34,
+            "ESC 退出 · ← / → 切换页签 · 滚轮: 切页签 / 剧集页翻页"
+            .. " · 可点击: 页签 / 翻页 / 链接 / ×",
+            17, C.faint, { align = 5 })
+    end
 
     if not overlay then
         overlay = mp.create_osd_overlay("ass-events")
@@ -677,22 +691,13 @@ local function window_to_canvas(wx, wy)
     return wx / d.w * o.res_x, wy / d.h * o.res_y
 end
 
-local function open_url(url)
-    local plat = mp.get_property_native("platform")
-    local args
-    if plat == "windows" then
-        args = { "cmd", "/c", "start", "", url }
-    elseif plat == "darwin" then
-        args = { "open", url }
-    else
-        args = { "xdg-open", url }
-    end
-    mp_utils.subprocess({ args = args, playback_only = false, cancellable = false })
-end
+local open_url = require("src.utils").open_url
 
 local function hide()
     if not shown then return end
     shown = false
+    dismissed = true
+    panel_message = nil
     for _, name in ipairs(bound_keys) do
         pcall(mp.remove_key_binding, name)
     end
@@ -770,6 +775,9 @@ local function show(forced_id, silent)
     if forced_id and forced_id ~= "" then
         data = load_info(tostring(forced_id))
         cur_ep, cur_ep_id = nil, nil
+    elseif match_message then
+        data, cur_ep, cur_ep_id = {}, nil, nil
+        panel_message = match_message
     elseif not load_for_current() then
         data = nil
     end
@@ -796,7 +804,7 @@ local function show(forced_id, silent)
         mp.add_forced_key_binding(b[1], b[2], b[3])
         bound_keys[#bound_keys + 1] = b[2]
     end
-    cover.load(data)
+    if not panel_message then cover.load(data) end
     render()
 end
 
@@ -858,25 +866,27 @@ mp.observe_property("osd-dimensions", "native", function()
     if shown then render() end
 end)
 
--- 新文件: 清除上一部作品的精确匹配; 面板若开着则关闭 (数据已过期)
-mp.register_event("file-loaded", function()
-    current.anime_id, current.episode_id = nil, nil
-    if shown then hide() end
-    if o.auto_show and load_for_current() and cur_ep then show(nil, true) end
-end)
-
 mp.register_event("shutdown", hide)
 
---==============================================================================
--- 集成接口 (main.lua 调用)
---==============================================================================
 local M = {}
 
-function M.notify_match(anime_id, episode_id)
-    current.anime_id = anime_id and tostring(anime_id) or nil
-    current.episode_id = episode_id and tostring(episode_id) or nil
-    if o.auto_show and not shown and current.anime_id then
-        if load_for_current() and cur_ep then show(nil, true) end
+function M.reset()
+    hide()
+    current, match_message, dismissed = nil, nil, false
+end
+
+function M.notify_match(context, message)
+    current, match_message = context, message
+    if shown and panel_message then
+        if try_bridge() then
+            panel_message = nil
+            cover.load(data)
+        else
+            panel_message = message or "未找到番剧信息"
+        end
+        render()
+    elseif o.auto_show and not shown and not dismissed and context and context.episode_info then
+        show(nil, true)
     end
 end
 
