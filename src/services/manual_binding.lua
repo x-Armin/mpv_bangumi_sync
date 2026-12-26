@@ -22,7 +22,12 @@ end
 function M.get()
   local key = M.current_key()
   local data = key and json_store.read(BINDINGS_PATH) or nil
-  return data and data[key] or nil
+  return data and data[key] or nil, data
+end
+
+function M.for_local_path(data, path)
+  if not data then return nil end
+  return data[sha256((path:gsub("\\", "/")))]
 end
 
 function M.save(subject_id, episode, title)
@@ -32,7 +37,7 @@ function M.save(subject_id, episode, title)
   end
   local data = json_store.read(BINDINGS_PATH) or {}
   data[key] = {subject_id = tonumber(subject_id), episode = episode, title = title}
-  return json_store.write(BINDINGS_PATH, data, {atomic = true})
+  return json_store.write(BINDINGS_PATH, data)
 end
 
 function M.clear()
@@ -42,7 +47,7 @@ function M.clear()
     return true
   end
   data[key] = nil
-  return json_store.write(BINDINGS_PATH, data, {atomic = true})
+  return json_store.write(BINDINGS_PATH, data)
 end
 
 -- 指定 ID 不存在时不回退到集数猜测，避免误标另一集。
@@ -53,6 +58,16 @@ function M.find_episode(episodes, binding)
     end
   end
   return nil
+end
+
+function M.subject_label(subject)
+  for _, field in ipairs({"name_cn", "name"}) do
+    local name = subject[field]
+    if type(name) == "string" and name:find("%S") then
+      return name:match("^%s*(.-)%s*$")
+    end
+  end
+  return "#" .. tostring(subject.id)
 end
 
 function M.episode_label(episode)

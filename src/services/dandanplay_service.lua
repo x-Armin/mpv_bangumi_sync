@@ -1,84 +1,27 @@
-local dandanplay_api = require "src.dandanplay_api"
+local api = require "src.dandanplay_api"
 local sync_context = require "src.services.sync_context"
-
-local function get_anime_info_cached(episode_id, anime_id, opts)
-  if sync_context and sync_context.get_anime_info_cached then
-    return sync_context.get_anime_info_cached(episode_id, anime_id, opts)
-  end
-  return nil
-end
-
 
 local M = {}
 
 function M.dandanplay_search(keyword)
-  return {
-    execute = function()
-      local results = dandanplay_api.search_anime(keyword)
-      local formatted = {}
-      for _, result in ipairs(results) do
-        table.insert(formatted, {
-          id = result.animeId,
-          title = result.animeTitle,
-          type = result.type,
-        })
-      end
-      return formatted
-    end,
-    async = function(cb)
-      if cb and cb.resp then
-        local results = dandanplay_api.search_anime(keyword)
-        local formatted = {}
-        for _, result in ipairs(results) do
-          table.insert(formatted, {
-            id = result.animeId,
-            title = result.animeTitle,
-            type = result.type,
-          })
-        end
-        cb.resp(formatted)
-      end
-    end,
-  }
+  local results = api.search_anime(keyword)
+  if not results then return nil end
+  local formatted = {}
+  for i, item in ipairs(results) do
+    formatted[i] = {id = item.animeId, title = item.animeTitle, type = item.type}
+  end
+  return formatted
 end
 
--- 获取剧集列表
 function M.get_dandanplay_episodes(anime_id)
   local anchor_id = anime_id * 10000 + 1
-  local anime_info = get_anime_info_cached(anchor_id, anime_id, {force_refresh = false})
-  
-  if not anime_info or not anime_info.episodes then
-    return {
-      execute = function()
-        return {}
-      end,
-      async = function(cb)
-        if cb and cb.resp then
-          cb.resp({})
-        end
-      end,
-    }
-  end
-  
+  local info = sync_context.get_anime_info_cached(anchor_id, anime_id)
+  if not info or not info.episodes then return nil end
   local episodes = {}
-  for _, episode in ipairs(anime_info.episodes) do
-    table.insert(episodes, {
-      id = episode.episodeId,
-      title = episode.episodeTitle,
-    })
+  for i, item in ipairs(info.episodes) do
+    episodes[i] = {id = item.episodeId, title = item.episodeTitle}
   end
-  
-  return {
-    execute = function()
-      return episodes
-    end,
-    async = function(cb)
-      if cb and cb.resp then
-        cb.resp(episodes)
-      end
-    end,
-  }
+  return episodes
 end
-
 
 return M

@@ -2,7 +2,7 @@ local opt = require "mp.options"
 
 local DEFAULT_BANGUMI_API = "https://api.bgm.tv"
 
-Options = {
+local Options = {
   -- Bangumi访问令牌（必需）
   bgm_access_token = "",
 

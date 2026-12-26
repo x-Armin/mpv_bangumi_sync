@@ -62,50 +62,19 @@ function M.read(path, opts)
   return data
 end
 
-local function rename_replace(tmp_path, path)
-  local ok = os.rename(tmp_path, path)
-  if ok then
-    return true
-  end
-  os.remove(path)
-  ok = os.rename(tmp_path, path)
-  if ok then
-    return true
-  end
-  return false
-end
+-- 所有调用统一先写同目录临时文件，再替换目标，序列化或落盘失败不动旧文件。
+function M.write(path, data)
+  if data == nil then return false end
+  local ok, json = pcall(mp_utils.format_json, data)
+  if not ok or not json then return false end
 
-function M.write(path, data, opts)
-  opts = opts or {}
-  if data == nil then
-    return false
-  end
-  local json = mp_utils.format_json(data)
-  if not json then
-    return false
-  end
   ensure_parent_dir(path)
-  if opts.atomic == false then
-    local file = io.open(path, "w")
-    if not file then
-      return false
-    end
-    file:write(json)
-    file:close()
-    return true
-  end
-
-  local tmp_path = path .. ".tmp"
+  local tmp_path = path .. "." .. tostring(mp.get_property_number("pid") or 0) .. ".tmp"
   local file = io.open(tmp_path, "w")
-  if not file then
-    return false
-  end
-  file:write(json)
-  file:close()
-
-  if rename_replace(tmp_path, path) then
-    return true
-  end
+  if not file then return false end
+  local written = file:write(json)
+  local closed = file:close()
+  if written and closed and paths.replace_file(tmp_path, path) then return true end
 
   os.remove(tmp_path)
   return false

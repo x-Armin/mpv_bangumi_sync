@@ -1,4 +1,5 @@
 local mp_utils = require "mp.utils"
+local sha256 = require "src.sha256"
 local M = {}
 
 function M.table_merge(dest, source, forceOverride)
@@ -24,86 +25,17 @@ function M.file_exists(filename)
   return file_info and file_info.is_file
 end
 
--- 对mpv subprocess 命令的封装
----@param args table
-function M.subprocess_wrapper(args)
-  ---检查并返回subprocess的stdout结果(必须为json)
-  ---@param result any
-  -- ---@return table?
-  local check_result = function(result)
-    if result.status ~= 0 then
-      mp.msg.error("subprocess 执行失败: status=" .. result.status)
-      return nil
-    end
-
-    if not result.stdout or result.stdout == "" then
-      mp.msg.verbose "stdout为空"
-      return {}
-    end
-
-    local json_result = mp_utils.parse_json(result.stdout)
-    if not json_result then
-      mp.msg.error("解析JSON失败: " .. result.stdout)
-      return nil
-    end
-
-    return json_result
+function M.open_url(url)
+  local platform = mp.get_property_native("platform")
+  local args
+  if platform == "windows" then
+    args = {"cmd", "/c", "start", "", url}
+  elseif platform == "darwin" then
+    args = {"open", url}
+  else
+    args = {"xdg-open", url}
   end
-
-  local function async(cb)
-    cb = cb or {}
-    cb.resp = cb.resp or function(_) end
-    cb.err = cb.err or function() end
-
-    mp.command_native_async({
-      name = "subprocess",
-      args = args,
-      playback_only = false,
-      capture_stdout = true,
-      capture_stderr = true,
-    }, function(success, result, error)
-      if not success or not result or result.status ~= 0 then
-        local exit_code = (result and result.status or "unknown")
-        local message = error
-          or (result and result.stdout .. result.stderr)
-          or ""
-        mp.msg.error(
-          "Calling failed. Exit code: " .. exit_code .. " Error: " .. message
-        )
-        cb.err()
-        return
-      end
-      local json_result = check_result(result)
-      cb.resp(json_result)
-    end)
-  end
-
-  return {
-    execute = function()
-      local result = mp.command_native {
-        name = "subprocess",
-        args = args,
-        playback_only = false,
-        capture_stdout = true,
-        capture_stderr = true,
-      }
-      return check_result(result)
-    end,
-    async = async,
-  }
-end
-
-function M.subprocess_err()
-  return {
-    execute = function()
-      return nil
-    end,
-    async = function(cb)
-      if cb and cb.err then
-        cb.err()
-      end
-    end,
-  }
+  mp.command_native_async({name = "subprocess", args = args, playback_only = false})
 end
 
 function M.is_protocol(path)
@@ -128,8 +60,29 @@ function M.stable_url_key(value)
   if value == nil then
     return nil
   end
-  local key = tostring(value):gsub("#.*$", ""):gsub("%?.*$", "")
-  return M.url_decode(key)
+  -- 查询参数可能决定具体单集。缓存中仅保存完整地址的摘要。
+  return "url:" .. sha256(tostring(value))
+end
+
+-- 搜索时容忍标点差异。缓存需要保留能区分续作的符号。
+function M.normalize_cache_title(title)
+  if not title then return nil end
+  local normalized = title:lower():gsub("＋", "+"):gsub("　", ""):gsub("[%s_|]+", "")
+  return normalized ~= "" and normalized or nil
+end
+
+function M.normalize_search_title(title)
+  if not title then
+    return nil
+  end
+  local normalized = tostring(title):match("^%s*(.-)%s*$")
+  if not normalized or normalized == "" then
+    return nil
+  end
+  normalized = normalized:lower()
+  normalized = normalized:gsub("[%s%p_%-]+", "")
+  normalized = normalized:gsub("　", "")
+  return normalized ~= "" and normalized or nil
 end
 
 -- 简单的JSON格式化（用于HTTP请求）
@@ -158,6 +111,60 @@ function M.format_json(data)
   return "{}"
 end
 
+local UTF8_PATTERN = "[\1-\127\194-\244][\128-\191]*"
+local CHINESE_NUM_MAP = {
+  ["零"] = 0, ["一"] = 1, ["二"] = 2, ["三"] = 3, ["四"] = 4,
+  ["五"] = 5, ["六"] = 6, ["七"] = 7, ["八"] = 8, ["九"] = 9,
+  ["十"] = 10, ["百"] = 100, ["千"] = 1000, ["万"] = 10000,
+}
+function M.is_chinese_number_text(value)
+  if not value or value == "" then
+    return false
+  end
+  for uchar in tostring(value):gmatch(UTF8_PATTERN) do
+    if not CHINESE_NUM_MAP[uchar] then
+      return false
+    end
+  end
+  return true
+end
+
+function M.chinese_to_number(cn)
+  local total = 0
+  local num = 0
+  local unit = 1
+
+  local chars = {}
+  for uchar in cn:gmatch(UTF8_PATTERN) do
+    table.insert(chars, 1, uchar)
+  end
+
+  for _, char in ipairs(chars) do
+    local val = CHINESE_NUM_MAP[char]
+    if val then
+      if val >= 10 then
+        if num == 0 then
+          num = 1
+        end
+        unit = val
+      else
+        total = total + val * unit
+        unit = 1
+        num = 0
+      end
+    end
+  end
+
+  if unit > 1 then
+    total = total + num * unit
+  end
+
+  if total > 0 then
+    return total
+  end
+  return num
+end
+
 -- 字符串trim函数
 local function trim(s)
   return s:match("^%s*(.-)%s*$")
@@ -166,6 +173,7 @@ end
 local NOISE_TAGS = {
   ["aac"] = true,
   ["ac3"] = true,
+  ["eac3"] = true,
   ["av1"] = true,
   ["bd"] = true,
   ["bdrip"] = true,
@@ -218,7 +226,7 @@ local function normalize_episode_number(ep_text, allow_large)
   return ep
 end
 
-local function is_noise_token(token)
+function M.is_noise_token(token)
   if not token or token == "" then
     return true
   end
@@ -293,7 +301,7 @@ local function segment_is_noise(segment)
     return true
   end
   for _, token in ipairs(tokens) do
-    if not is_noise_token(token) then
+    if not M.is_noise_token(token) then
       return false
     end
   end
@@ -450,7 +458,7 @@ function M.extract_info_from_filename(filename)
   for _, part in ipairs(title_parts) do
     local trimmed = trim(part)
     if part ~= "-" and trimmed ~= "" then
-      if not is_noise_token(trimmed) then
+      if not M.is_noise_token(trimmed) then
         table.insert(cleaned_parts, trimmed)
       end
     end

@@ -1,6 +1,6 @@
 local title_guess = require "src.title_guess"
 local stream_data = require "src.stream_data"
-local sync_context = require "src.services.sync_context"
+local episode_cache = require "src.services.episode_cache"
 local bangumi_api = require "src.bangumi_api"
 local episode_matcher = require "src.episode_matcher"
 local utils = require "src.utils"
@@ -31,7 +31,7 @@ local function fetch_subject(bgm_id, opts)
   end
 
   local res = bangumi_api.get_subject(bgm_id)
-  if not res or tonumber(res.status_code or 0) >= 400 or not res.body then
+  if not res or tonumber(res.status_code) ~= 200 or not res.body or not res.body.id then
     return nil
   end
   if not opts or opts.save ~= false then
@@ -158,7 +158,7 @@ local function search_bangumi_subject(title_info)
 
   mp.msg.verbose("stream_context: 搜索Bangumi条目 " .. tostring(query))
   local res = bangumi_api.search_subjects(query, {limit = SEARCH_LIMIT, type_filter = {2}})
-  if not res or tonumber(res.status_code or 0) >= 400 or not res.body then
+  if not res or tonumber(res.status_code) ~= 200 or not res.body then
     mp.msg.verbose("stream_context: Bangumi搜索失败 " .. tostring(query))
     return nil
   end
@@ -248,7 +248,7 @@ local function build_context(title_info, bgm_id, bgm_source, subject, opts)
   end
 
   local runtime_episode_id = tonumber(bgm_id) * 10000 + (binding and 0 or title_info.episode_no)
-  local episodes = sync_context.get_user_episodes_cached(
+  local episodes = episode_cache.load(
     runtime_episode_id,
     bgm_id,
     {force_refresh = opts and opts.force_refresh == true, all_types = binding ~= nil}
@@ -318,6 +318,7 @@ local function build_context(title_info, bgm_id, bgm_source, subject, opts)
       episode_id = runtime_episode_id,
       episode_info = episode_info,
       anime_info = anime_info,
+      subject = subject.id and subject or nil,
       bgm_id = bgm_id,
       bgm_url = bgm_url,
       episodes = episodes,
@@ -332,7 +333,7 @@ local function build_context(title_info, bgm_id, bgm_source, subject, opts)
   }
 end
 
-local function sync_context_execute(opts)
+function M.sync_context(opts)
   opts = opts or {}
   local binding = manual_binding.get()
   opts.manual_binding = binding
@@ -378,27 +379,7 @@ local function sync_context_execute(opts)
     }
   end
 
-  local result = build_context(title_info, bgm_id, bgm_source, subject, opts)
-  return result
-end
-
-function M.sync_context(opts)
-  return {
-    execute = function()
-      return sync_context_execute(opts)
-    end,
-    async = function(cb)
-      cb = cb or {}
-      cb.resp = cb.resp or function(_) end
-      cb.err = cb.err or function(_) end
-      local result = sync_context_execute(opts)
-      if result and result.status ~= "error" then
-        cb.resp(result)
-      else
-        cb.err(result)
-      end
-    end,
-  }
+  return build_context(title_info, bgm_id, bgm_source, subject, opts)
 end
 
 function M.bind_current_subject(bgm_id)
@@ -406,15 +387,12 @@ function M.bind_current_subject(bgm_id)
   if not title_info or not title_info.normalized_title then
     return false, "TitleUnavailable"
   end
-  local ok = ensure_subject_binding(title_info, bgm_id, "manual")
+  -- 手动选集先落本地绑定，详情由后续匹配任务异步拉取。
+  local ok = stream_data.bind_subject(title_info, bgm_id, nil, "manual")
   if not ok then
     return false, "SaveFailed"
   end
   return true, nil
-end
-
-function M.get_current_title_info()
-  return title_guess.get_current_title_info()
 end
 
 return M

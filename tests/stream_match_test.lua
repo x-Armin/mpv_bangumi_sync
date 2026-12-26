@@ -33,13 +33,14 @@ local function run()
     reload = cb
   end}
   package.loaded["mp.input"] = {}
-  package.loaded["src.paths"] = {DATA_PATH = "memory"}
+  package.loaded["src.paths"] = {DATA_PATH = "memory", with_file_lock = function(_, fn) return fn() end,
+    acquire_lock = function() return noop end}
   package.loaded["src.db"] = {prune = noop, get_path = function() return "episodes" end}
   package.loaded["src.core.json_store"] = {
     read = function(path) return files[path] end,
     write = function(path, data) files[path] = data; return true end,
   }
-  package.loaded["src.UI.draw_menu"] = {notify_match = noop}
+  package.loaded["src.UI.draw_menu"] = {notify_match = noop, reset = noop}
   package.loaded["src.title_guess"] = {get_default_search_query = noop}
   package.loaded["src.services.dandanplay_service"] = {}
   package.loaded["src.bangumi_api"] = {
@@ -58,14 +59,12 @@ local function run()
       matches[#matches + 1] = stream and "stream" or opts.remote_url and "file" or "local"
       local binding = opts.manual_bgm_id and require("src.services.manual_binding").get()
       local id = binding and binding.episode.id or 101
-      return {async = function(cb)
-        cb.resp({status = "ok", context = {
+      return {status = "ok", context = {
           bgm_id = opts.manual_bgm_id or 99, anime_info = {animeId = 9},
           episode_info = {episodeId = 90001, bgmEpisodeId = id, animeTitle = "Example", episodeEp = 1},
           episodes = {data = {{episode = {id = id, type = 0, ep = 1}, type = 0}}},
           storage = {key = "storage1", batch_sync_threshold = threshold},
-        }})
-      end}
+      }}
     end}
   end
   package.loaded["src.services.sync_context"] = service(false)
@@ -79,27 +78,27 @@ local function run()
   local stream = "https://video.test/live.m3u8"
   play(stream)
   assert(matches[1] == "stream", "默认应自动匹配流媒体")
-  Options.enable_stream_match = "no"
+  require("src.config").options.enable_stream_match = "no"
   reload()
   play("https://video.test/show.MKV?part=1")
   play("https://dav.test/download/12")
   play("D:/Anime/Example.mkv")
   assert(table.concat(matches, ",") == "stream,file,file,local", "完整文件和本地视频应照常匹配")
-  assert(timer and CurrentEpContext.bgm_episode_id == 101, "本地视频未启动进度检测")
+  assert(timer and matches[4] == "local", "本地视频未启动进度检测")
 
   play(stream)
   assert(#matches == 4, "关闭开关后仍自动匹配流媒体")
   props["time-pos"] = 95
   if timer then timer.tick() end
   assert(#writes == 0, "流媒体进度将上一个视频误标为已看")
-  assert(not timer and not CurrentEpContext, "跳过匹配后仍保留上一集的播放状态")
+  assert(not timer, "跳过匹配后仍保留上一集的播放状态")
   messages["bgm-set-episode-status"]("2")
   messages["open-bangumi-info"]()
   assert(osd:find("未获取") and not osd:find("Example"), "无 uosc 时仍显示上一集")
   messages["uosc-version"]()
   messages["open-bangumi-info"]()
   assert(menu.title ~= "Example" and menu.items[2].title:find("未获取"), "菜单仍显示上一集")
-  assert(NetworkModeText == "流媒体", "跳过匹配后应保留当前网络模式")
+  assert(menu.items[#menu.items - 1].title:find("流媒体"), "跳过匹配后应保留当前网络模式")
 
   messages["bgm-select-subject"]("77", "Manual")
   local choice = menu.items[1].value

@@ -1,6 +1,4 @@
 local utils = require "src.utils"
-local db = require "src.db"
-local json_store = require "src.core.json_store"
 local episode_matcher = require "src.episode_matcher"
 
 local M = {}
@@ -16,30 +14,24 @@ function M.map_status(status)
   return status_map[status] or "未知"
 end
 
-function M.collection_is_watched(collection)
-  if not collection then
-    return false
+-- 待提交的目标只影响展示，不计入远端的已看数。
+function M.sync_text(entry)
+  if not entry then return nil end
+  if entry.phase == "deferred" then return "看完，待同步" end
+  local action = entry.status == 0 and "（取消已看）" or ""
+  if entry.phase == "syncing" then return "同步中" .. action end
+  if entry.phase == "queued" then return "等待同步" .. action end
+  if entry.phase == "paused" then return "待同步，自动重试已暂停" end
+  if entry.phase == "blocked" then
+    if entry.code == 401 or entry.code == 403 then return "同步失败，请检查令牌或权限" end
+    return "同步失败（HTTP " .. tostring(entry.code) .. "），请手动重试"
   end
-  local status = collection.type
-  if type(collection.status) == "table" then
-    status = collection.status.id or collection.status.name or status
-  end
-  if tonumber(status) == 2 then
-    return true
-  end
-  status = tostring(status or ""):lower()
-  return status == "collect" or status == "watched" or status == "看过"
+  if entry.phase == "retry" then return "同步失败，待重试" .. action end
 end
 
 function M.compute(current_episode_info, episodes_data)
   if not current_episode_info or not current_episode_info.episodeId then
     return nil
-  end
-
-  if not episodes_data then
-    local episodes_path = db.get_path(current_episode_info.episodeId,
-      current_episode_info.manualEpisode and "episodes_all" or "episodes")
-    episodes_data = json_store.read(episodes_path)
   end
 
   if not episodes_data or not episodes_data.data then
@@ -63,7 +55,7 @@ function M.compute(current_episode_info, episodes_data)
   local watched = 0
 
   for _, ep_info in ipairs(episodes) do
-    if ep_info.type == 2 then
+    if tonumber(ep_info.type) == 2 then
       watched = watched + 1
     end
   end
@@ -117,13 +109,8 @@ function M.compute(current_episode_info, episodes_data)
     end
   end
 
-  local status = target and target.type or nil
-  local manual_special = current_episode_info.manualEpisode
-    and target and target.episode and tonumber(target.episode.type) ~= 0
-  if target and not manual_special and M.collection_is_watched(episodes_data.collection) then
-    status = 2
-    watched = total
-  end
+  -- 番剧的收藏状态和单集格子独立，条目“看过”不能代替单集确认。
+  local status = target and tonumber(target.type) or nil
   local updated_info = current_episode_info
 
   if target and target.episode then

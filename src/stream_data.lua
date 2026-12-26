@@ -77,7 +77,7 @@ end
 
 local function save_data(data)
   data = normalize_data(data)
-  return json_store.write(STREAM_DATA_PATH, data, {atomic = true})
+  return json_store.write(STREAM_DATA_PATH, data)
 end
 
 local function trim(value)
