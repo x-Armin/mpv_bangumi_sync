@@ -796,8 +796,8 @@ local function show(forced_id, silent)
         mp.add_forced_key_binding(b[1], b[2], b[3])
         bound_keys[#bound_keys + 1] = b[2]
     end
-    render()
     cover.load(data)
+    render()
 end
 
 local function toggle()

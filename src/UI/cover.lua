@@ -164,15 +164,18 @@ function M.create(opts)
     function self.load(data)
         self.data = data
         local url = cover_url(data)
-        msg.error(url)
-        if not url then return end
         local aid = anime_id_of(data)
+        if not url or not aid then
+            self.anime_id, self.url, self.path = nil, nil, nil
+            self.failed, self.loading = false, false
+            return
+        end
 
         if self.anime_id == aid then return end
         self.anime_id, self.url = aid, url
         self.path, self.failed, self.loading = nil, false, true
 
-        if cache_dir == "" then
+        if root_dir == "" then
             self.loading, self.failed = false, true
             return
         end
@@ -231,8 +234,7 @@ function M.create(opts)
                 else
                     os.remove(raw)
                     self.loading, self.failed = false, true
-                    msg.warn(fmt("封面下载失败 (mpv=%s, ffmpeg=%s): %s",
-                        tostring(status), tostring(st2), url))
+                    msg.warn(fmt("封面下载失败 (mpv=%s, ffmpeg=%s)", tostring(status), tostring(st2)))
                     on_redraw()
                 end
             end)
@@ -254,8 +256,10 @@ function M.create(opts)
             ass.push_text(A, x + M.W / 2, y + M.H / 2 - 14, "封面加载失败", 18, ass.C.faint, { align = 5 })
             ass.push_text(A, x + M.W / 2, y + M.H / 2 + 16, "点击重试", 16, ass.C.accent, { align = 5 })
             ass.add_btn(buttons, x, y, M.W, M.H, "cover", "retry")
-        else
+        elseif self.loading then
             ass.push_text(A, x + M.W / 2, y + M.H / 2, "封面加载中…", 18, ass.C.faint, { align = 5 })
+        else
+            ass.push_text(A, x + M.W / 2, y + M.H / 2, "暂无封面", 18, ass.C.faint, { align = 5 })
         end
     end
 
