@@ -250,8 +250,8 @@ local function expand_mpv_path(value)
   if ok and type(expanded) == "string" and expanded ~= "" then
     return expanded
   end
-  mp.msg.warn("expand_mpv_path: normalize-path 失败, 使用原始值: " .. value)
-  return value
+  mp.msg.error("无法展开数据目录路径: " .. value)
+  return nil
 end
 
 local function is_absolute_path(path)
@@ -263,10 +263,12 @@ end
 -- 获取数据目录（用于存储缓存和数据库）
 -- 配置了 data_path 时优先使用（绝对路径直接使用，相对路径基于 mpv 配置目录解析），
 -- 未配置时使用默认目录 <mpv配置目录>/script-data/mpv_bangumi_sync
-function M.get_data_path()
+local function resolve_data_path()
   local custom = get_custom_data_path()
   if custom then
-    local normalized = expand_mpv_path(custom):gsub("\\", "/")
+    local expanded = expand_mpv_path(custom)
+    if not expanded then return nil end
+    local normalized = expanded:gsub("\\", "/")
     if is_absolute_path(normalized) then
       return normalized
     end
@@ -289,34 +291,43 @@ function M.get_data_path()
   )
 end
 
+local function run_fs(args)
+  local result = mp.command_native({
+    name = "subprocess", args = args, playback_only = false, capture_stderr = true,
+  })
+  return result and result.status == 0
+end
+
 function M.ensure_dir(path)
   if not path or path == "" then
     mp.msg.error("ensure_dir: path is nil or empty")
-    return
+    return false
   end
   
   -- 规范化路径分隔符
   path = path:gsub("\\", "/")
 
   local info = mp_utils.file_info(path)
-  if info and info.is_dir then
-    return
+  if info then
+    if info.is_dir then return true end
+    mp.msg.error("目录路径已被文件占用: " .. path)
+    return false
   end
-
-  local parent = path:match("^(.+)/[^/]+$")
-  if parent and parent ~= path and not is_windows_root(parent) then
-    M.ensure_dir(parent)
-  end
-
   local platform = mp.get_property_native("platform")
   if platform == "windows" then
-    if not create_windows_dir(path) then
-      mp.msg.error("ensure_dir: failed to create directory: " .. tostring(path))
+    -- UNC 服务器和共享根必须已存在，不尝试创建或回退到本地目录。
+    path = path:gsub("/+$", "")
+    if is_windows_root(path) or path:match("^//[^/]+/?[^/]*$") then return false end
+    local parent = path:match("^(.+)/[^/]+$")
+    if parent and not is_windows_root(parent) and not M.ensure_dir(parent) then
+      return false
     end
+    if not create_windows_dir(path) then return false end
   else
-    -- Linux/Mac: 使用 mkdir -p
-    os.execute('mkdir -p "' .. path .. '"')
+    if not run_fs({"mkdir", "-p", "--", path}) then return false end
   end
+  info = mp_utils.file_info(path)
+  return info and info.is_dir or false
 end
 
 -- 删除目录
@@ -350,18 +361,38 @@ function M.remove_dir(path)
     return false
   end
 
-  os.execute('rm -rf "' .. path .. '"')
-  return true
+  return run_fs({"rm", "-rf", "--", path})
 end
 
--- 初始化路径
-M.DATA_PATH = M.get_data_path()
-if M.DATA_PATH then
-  M.ensure_dir(M.DATA_PATH)
-else
-  mp.msg.error("无法确定数据目录路径")
-  M.DATA_PATH = ""
+-- 播放期间所有模块共用同一个目录，包括配置热更新后的详情面板。
+function M.get_data_path()
+  return M.DATA_PATH
+end
+
+local function writable(dir)
+  if not M.ensure_dir(dir) then return false end
+  local name = string.format(".mpv-bgm-%d-%d-%.6f.tmp",
+    mp.get_property_number("pid") or 0, os.time(), mp.get_time())
+  local probe = mp_utils.join_path(dir, name)
+  if mp_utils.file_info(probe) then return false end
+  local file = io.open(probe, "wb")
+  if not file then return false end
+  local written = file:write("1")
+  local closed = file:close()
+  local removed
+  if mp.get_property_native("platform") == "windows" then
+    removed = delete_windows_file(probe)
+  else
+    removed = os.remove(probe)
+  end
+  return written and closed and removed
+end
+
+M.DATA_PATH = resolve_data_path()
+if not M.DATA_PATH or not writable(M.DATA_PATH) then
+  local message = "Bangumi 数据目录不可用，请检查 data_path 和读写权限后重启 mpv"
+  mp.osd_message(message, 8)
+  error(message .. ": " .. tostring(M.DATA_PATH), 0)
 end
 
 return M
-

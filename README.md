@@ -89,9 +89,13 @@ storage2=D:/补番/
 
 退出 mpv 时最多等待 5 秒。下次启动时，插件会自动补交未确认的记录，无需重新播放。队列按 Bangumi API 地址和访问令牌隔离，换用新令牌后不会提交旧令牌下的记录。
 
-升级时如需清理旧缓存，请在首次启动新版前完成。新版将待同步记录保存在 mpv 配置目录的 `script-data/mpv_bangumi_sync/pending_syncs_*.json` 中。清理数据目录时请保留这些文件。
+### 数据目录
 
-代理、备用 Bangumi 服务地址、网络视频域名和番剧信息面板的设置见[配置示例](mpv_bangumi_sync.conf)。匹配记录和手动绑定保存在 mpv 配置目录下的 `script-data/mpv_bangumi_sync/`。
+默认使用 mpv 配置目录下的 `script-data/mpv_bangumi_sync/`。可在配置文件中指定 `data_path=D:/mpv-data/bangumi` 或相对于 mpv 配置目录的路径。修改后重启 mpv。请使用可读写的专用目录。目录不可用时插件会停止加载并提示检查配置。
+
+切换目录不会自动搬移数据。退出所有播放器后再复制匹配记录、手动绑定和待同步文件 `pending_syncs_*.json`。清理缓存时请保留待同步文件。迁移前请先阅读[测试版升级提醒](https://github.com/x-Armin/mpv_bangumi_sync/releases/tag/v1.3.0-beta.1)。
+
+代理、备用 Bangumi 服务地址、网络视频域名和番剧信息面板的设置见[配置示例](mpv_bangumi_sync.conf)。
 
 ## 感谢
 
