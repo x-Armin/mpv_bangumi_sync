@@ -123,8 +123,8 @@ local function remove_windows_dir(path)
   return err == 2 or err == 3
 end
 
--- 仅在读改写同一个本地文件时持锁，回调不能等待网络或挂起协程。
-local function acquire_lock(path)
+-- 非阻塞获取。网络写锁和队列文件锁使用不同的路径。
+function M.acquire_lock(path, stale_after)
   if mp.get_property_native("platform") == "windows" then
     local fs = get_windows_fs()
     local wide = fs and utf8_to_wide(path:gsub("/", "\\"))
@@ -139,7 +139,7 @@ local function acquire_lock(path)
   else
     -- 非 LuaJIT 的 mpv 也可用。mkdir 不带 -p，只有创建者可进入。
     local info = mp_utils.file_info(path)
-    if info and info.is_dir and os.time() - info.mtime > 60 then
+    if info and info.is_dir and os.time() - info.mtime > (stale_after or 60) then
       os.remove(path) -- 仅回收异常退出遗留的空目录
     end
     local result = mp.command_native({
@@ -153,7 +153,7 @@ local function acquire_lock(path)
 end
 
 function M.with_file_lock(path, fn)
-  local release, reason = acquire_lock(path .. ".lock")
+  local release, reason = M.acquire_lock(path .. ".lock")
   if not release then return false, reason end
   local ok, result = pcall(fn)
   release()

@@ -24,10 +24,17 @@ local function fail()
   mp.commandv("quit", 1)
 end
 
+local disk = {}
 package.loaded["src.core.sync_store"] = {
   scope = function() return "test" end,
   load_pending = function() return {} end,
-  save_pending = function() return true end,
+  save_pending = function(entries)
+    disk = {}
+    for _, entry in ipairs(entries) do disk[entry.episode_id] = entry end
+    return true
+  end,
+  snapshot = function() return disk, 0 end,
+  lock_subject = function() return function() end end,
 }
 package.loaded["src.services.bangumi_service"] = {
   submit = function(batch)

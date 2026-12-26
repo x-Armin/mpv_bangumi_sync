@@ -60,15 +60,35 @@ function M.for_subject(subject_id)
   return states
 end
 
-local function can_complete(subject_id)
-  local function has_undo(pending)
-    for _, entry in ipairs(pending) do
-      if entry.subject_id == subject_id and entry.status == 0 then return true end
-    end
-    return false
+local function completion_revision(subject_id)
+  if dirty then return nil end
+  local rows, revision = sync_store.snapshot(subject_id)
+  if not rows then return nil end
+  for _, row in pairs(rows) do
+    if row.status == 0 then return nil end
   end
-  -- 包括尚未保存的本地撤销，以及其他播放器已经保存的撤销。
-  return not has_undo(entries) and not has_undo(sync_store.load_pending())
+  return revision
+end
+
+-- 另一个实例可能已经确认或替换了本实例缓冲的操作。失效的记录只从
+-- 内存移除，不能触发远端写入、修改已确认缓存或删除别人的新目标。
+local function validate(batch)
+  if dirty then return false end
+  local rows = sync_store.snapshot(batch[1].subject_id)
+  if not rows then return false end
+  local stale = {}
+  for _, entry in ipairs(batch) do
+    local row = rows[entry.episode_id]
+    local current, index = M.get(entry.subject_id, entry.episode_id)
+    if current == entry and (not row or row.change_id ~= entry.change_id or row.status ~= entry.status) then
+      entry.superseded = true
+      persisted[entry.episode_id] = nil
+      table.remove(entries, index)
+      stale[#stale + 1] = entry
+    end
+  end
+  notify(stale, {stale = true})
+  return true
 end
 
 local function same_batch(a, b)
@@ -139,20 +159,45 @@ pump = function()
   end
 
   local job = {}
+  local subject_id = batch[1].subject_id
+  local function lock()
+    if not job.release then job.release = sync_store.lock_subject(subject_id) end
+    return job.release ~= nil
+  end
+  local function unlock()
+    if job.release then job.release(); job.release = nil end
+  end
   running = job
   for _, entry in ipairs(batch) do entry.phase = "syncing" end
   notify(batch)
   local function done()
+    unlock()
     if running ~= job then return end
     running = nil
     pump()
   end
   job.cancel = task.run(function()
-    local result = service.submit(batch)
+    if not validate(batch) then
+      finish_batch(batch, {retryable = true})
+      return true
+    end
+    local active = {}
+    for _, entry in ipairs(batch) do
+      if not entry.superseded then active[#active + 1] = entry end
+    end
+    if #active == 0 then return true end
+    batch = active
+    local result = service.submit(batch, function() return lock() and validate(batch) end)
+    if result.success then validate(batch) end
     local changed = finish_batch(batch, result)
+    unlock()
     job.settled = true
     if result.success and batch[1].status == 2 and #changed == #batch then
-      if service.complete(batch[1].subject_id, result, can_complete) then
+      local revision = completion_revision(subject_id)
+      local function can_complete()
+        return lock() and completion_revision(subject_id) == revision
+      end
+      if revision and service.complete(subject_id, result, can_complete) then
         notify(changed, {collection_completed = true})
       end
     end
@@ -168,6 +213,7 @@ end
 
 function M.start(auto_enabled, on_change)
   if running and running.cancel then running.cancel() end
+  if running and running.release then running.release() end
   if save_timer then save_timer:kill(); save_timer = nil end
   running = nil
   enabled, listener, scope = auto_enabled, on_change, sync_store.scope()
@@ -255,6 +301,7 @@ function M.shutdown()
         mp.msg.warn("单集同步已完成，退出时未等到番剧完结检查结果")
       end
       mp.keep_running = false
+      if running and running.release then running.release(); running.release = nil end
       mp.add_timeout(0, function() end)
     end)
   end

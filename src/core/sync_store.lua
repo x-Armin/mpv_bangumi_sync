@@ -29,7 +29,7 @@ end
 local function read_entries(file)
   local saved = store.read(file)
   local entries, seen = {}, {}
-  if not saved and not utils.file_info(file) then return entries end
+  if not saved and not utils.file_info(file) then return entries, {} end
   if type(saved) ~= "table" or type(saved.entries) ~= "table" then
     mp.msg.error("待同步队列无法读取，保留原文件")
     return nil
@@ -49,7 +49,22 @@ local function read_entries(file)
       mp.msg.warn("跳过无效或重复的待同步记录")
     end
   end
-  return entries
+  return entries, type(saved.revisions) == "table" and saved.revisions or {}
+end
+
+-- 按账号和条目串行化远端修改。锁不阻塞其他实例保存新的用户操作。
+function M.lock_subject(subject_id)
+  return paths.acquire_lock(path() .. "." .. subject_id .. ".write.lock", 120)
+end
+
+function M.snapshot(subject_id)
+  local rows, revisions = read_entries(path())
+  if not rows then return nil end
+  local by_id = {}
+  for _, row in ipairs(rows) do
+    if row.subject_id == subject_id then by_id[row.episode_id] = row end
+  end
+  return by_id, revisions[tostring(subject_id)] or 0
 end
 
 function M.load_pending()
@@ -72,8 +87,13 @@ end
 function M.save_pending(entries, previous)
   local file = path()
   return paths.with_file_lock(file, function()
-    local disk = read_entries(file)
+    local disk, revisions = read_entries(file)
     if not disk then return false end
+    -- 即使待办已经清空，也要能识别查询期间完成的撤销。
+    local function bump(entry)
+      local key = tostring(entry.subject_id)
+      revisions[key] = (tonumber(revisions[key]) or 0) + 1
+    end
     local current, rows = {}, {}
     for _, entry in ipairs(entries) do current[entry.episode_id] = entry end
     for _, row in ipairs(disk) do
@@ -82,12 +102,16 @@ function M.save_pending(entries, previous)
       local replaced = now and now ~= old
       -- 旧格式没有 change_id，首次替换后也受版本检查保护。
       local removed = old and not now and old.change_id == row.change_id
+      if removed then bump(row) end
       if not replaced and not removed then rows[#rows + 1] = row end
     end
     for _, entry in ipairs(entries) do
-      if entry ~= previous[entry.episode_id] then rows[#rows + 1] = new_row(entry) end
+      if entry ~= previous[entry.episode_id] then
+        rows[#rows + 1] = new_row(entry)
+        bump(entry)
+      end
     end
-    return store.write(file, {entries = rows})
+    return store.write(file, {entries = rows, revisions = revisions})
   end)
 end
 

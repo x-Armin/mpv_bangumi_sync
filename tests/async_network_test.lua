@@ -21,8 +21,14 @@ local function run()
   }
   package.loaded["src.config"] = config
   local lock_busy, save_timer
+  local writers = {}
   package.loaded["src.paths"] = {
     DATA_PATH = "memory", ensure_dir = function() end,
+    acquire_lock = function(key)
+      if writers[key] then return nil, "busy" end
+      writers[key] = true
+      return function() writers[key] = nil end
+    end,
     with_file_lock = function(_, fn)
       if lock_busy then return false, "busy" end
       return fn()
@@ -348,6 +354,44 @@ local function run()
   local function new_queue()
     return assert(loadfile(dir .. "/../src/services/sync_queue.lua"))()
   end
+  -- B 恢复并提交 A 的缓冲记录，随后撤销成功。A 退出不能再次点亮。
+  local stale, second = new_queue(), new_queue()
+  stale.start(true)
+  stale.update({subject_id = 99, episode_id = 101, status = 2, auto = true,
+    storage = {batch_sync_threshold = 0}})
+  second.start(true)
+  respond(request("/users/tester/collections/99"), {type = 3})
+  respond(request("-X PATCH"), {}, 204)
+  second.update({subject_id = 99, episode_id = 101, status = 0})
+  respond(request("/users/tester/collections/99"), {type = 3})
+  respond(request("-X PUT"), {}, 204)
+  check(#saved() == 0, "撤销未完成")
+  count = #requests
+  stale.shutdown()
+  check(#requests == count and not stale.get(99, 101), "退出时重放了另一实例已撤销的目标")
+  -- 两个播放器已同时查收藏，只有拿到写锁的一个可以提交。
+  local first = new_queue()
+  first.start(true)
+  first.update({subject_id = 99, episode_id = 101, status = 2})
+  local slow = request("/users/tester/collections/99")
+  second.start(true)
+  respond(request("/users/tester/collections/99"), {type = 3})
+  local in_flight = request("-X PUT")
+  respond(slow, {type = 3})
+  check(requests[#requests] == in_flight and first.get(99, 101).phase == "retry", "同一条目并发写入")
+  respond(in_flight, {}, 204)
+  count = #requests
+  fire_retry(10)
+  check(#requests == count and not first.get(99, 101), "锁竞争后重复提交了已确认的记录")
+  -- 另一实例在收藏查询期间完成撤销，写前必须再检查磁盘。
+  first.update({subject_id = 99, episode_id = 101, status = 2})
+  slow = request("/users/tester/collections/99")
+  second.update({subject_id = 99, episode_id = 101, status = 0})
+  respond(request("/users/tester/collections/99"), {type = 3})
+  respond(request("-X PUT"), {}, 204)
+  count = #requests
+  respond(slow, {type = 3})
+  check(#requests == count and #saved() == 0, "收藏查询期间已被撤销的操作仍在执行")
   -- 旧文件没有 change_id。一个实例确认后，另一个实例保存其他集数时不应重新写回。
   local file = utils.join_path("memory", "pending_syncs_" .. require("src.core.sync_store").scope() .. ".json")
   files[file] = utils.format_json({entries = {
@@ -427,6 +471,17 @@ local function run()
   check(requests[#requests] == other_undo, "未识别另一播放器的撤销")
   respond(other_undo, {type = 3})
   respond(request("-X PUT"), {}, 204)
+  -- 撤销比旧列表先返回，此时磁盘已没有待办，仍不能完结。
+  queue.update({subject_id = 99, episode_id = 102, status = 2})
+  respond(request("/users/tester/collections/99"), {type = 3, subject = {eps = 2}})
+  respond(request("-X PUT"), {}, 204)
+  local outdated = request("/collections/99/episodes")
+  other.update({subject_id = 99, episode_id = 101, status = 0})
+  respond(request("/users/tester/collections/99"), {type = 3})
+  respond(request("-X PUT"), {}, 204)
+  count = #requests
+  respond(outdated, {total = 2, data = {episode(101, 1, 2), episode(102, 2, 2)}})
+  check(#saved() == 0 and #requests == count, "旧列表导致已撤销的番剧被自动完结")
   config.options.enable_auto_complete = false
   local function enqueue(id)
     queue.update({subject_id = 99, episode_id = id, runtime_id = 100002, auto = true, status = 2,

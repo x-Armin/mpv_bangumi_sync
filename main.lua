@@ -477,6 +477,7 @@ local function on_sync_change(batch, result)
   for _, entry in ipairs(batch) do
     if entry.episode_id == tonumber(context.bgm_episode_id) then current = entry end
   end
+  if current and result and result.stale then context.auto_suppressed = true end
   if result and result.success then
     update_episode_status_from_cache(context.episodes)
   end

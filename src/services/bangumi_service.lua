@@ -80,7 +80,7 @@ local function failure(res)
 end
 
 -- 队列负责分批和重试。每次提交都重新检查收藏，避免重试跳过未完成的前置操作。
-function M.submit(batch)
+function M.submit(batch, before_write)
   local first = batch[1]
   local subject_id, status = first.subject_id, first.status
   local res = bangumi_api.get_user_collection(subject_id)
@@ -92,6 +92,7 @@ function M.submit(batch)
     end
     return ids
   end
+  if not before_write() then return {retryable = true} end
   local ids = active_ids()
   if #ids == 0 then return {cancelled = true} end
   local missing = res and res.status_code == 404
@@ -109,6 +110,7 @@ function M.submit(batch)
   if status == 2 and previous then
     local update = bangumi_api.update_user_collection(subject_id, 3)
     if not response_succeeded(update) then return failure(update) end
+    if not before_write() then return {retryable = true} end
     ids = active_ids()
     if #ids == 0 then return {cancelled = true} end
     current = 3
