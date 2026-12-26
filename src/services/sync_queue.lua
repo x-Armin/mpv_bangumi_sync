@@ -6,13 +6,32 @@ local service = require "src.services.bangumi_service"
 local M = {}
 local delays = {10, 30, 60, 300}
 local entries = {}
+local persisted = {}
 local listener, retry_timer, running, scope
+local save_timer
 local enabled, closing, dirty = true, false, false
 local pump
 
-local function persist()
-  dirty = not sync_store.save_pending(entries)
-  if dirty then
+-- 修改目标时会创建新的 entry，重试只改变同一对象的调度状态。
+local function remember_persisted()
+  persisted = {}
+  for _, entry in ipairs(entries) do persisted[entry.episode_id] = entry end
+end
+
+local function persist(attempt)
+  if save_timer then save_timer:kill(); save_timer = nil end
+  local saved, reason = sync_store.save_pending(entries, persisted)
+  dirty = not saved
+  if saved then
+    remember_persisted()
+  elseif reason == "busy" and (attempt or 0) < 20 then
+    -- 不在 mpv 事件循环里等待其他实例释放文件。重试时合并最新的本地变更。
+    save_timer = mp.add_timeout(0.05, function()
+      save_timer = nil
+      persist((attempt or 0) + 1)
+      if closing and not running and not save_timer then mp.keep_running = false end
+    end)
+  else
     mp.msg.error("无法保存待同步队列")
     mp.osd_message("待同步队列保存失败，退出后可能丢失进度", 4)
   end
@@ -39,6 +58,17 @@ function M.for_subject(subject_id)
     if entry.subject_id == tonumber(subject_id) then states[entry.episode_id] = entry end
   end
   return states
+end
+
+local function can_complete(subject_id)
+  local function has_undo(pending)
+    for _, entry in ipairs(pending) do
+      if entry.subject_id == subject_id and entry.status == 0 then return true end
+    end
+    return false
+  end
+  -- 包括尚未保存的本地撤销，以及其他播放器已经保存的撤销。
+  return not has_undo(entries) and not has_undo(sync_store.load_pending())
 end
 
 local function same_batch(a, b)
@@ -104,7 +134,7 @@ pump = function()
   stop_retry_timer()
   local batch = next_batch()
   if #batch == 0 then
-    if closing then mp.keep_running = false end
+    if closing and not save_timer then mp.keep_running = false end
     return
   end
 
@@ -122,7 +152,7 @@ pump = function()
     local changed = finish_batch(batch, result)
     job.settled = true
     if result.success and batch[1].status == 2 and #changed == #batch then
-      if service.complete(batch[1].subject_id, result) then
+      if service.complete(batch[1].subject_id, result, can_complete) then
         notify(changed, {collection_completed = true})
       end
     end
@@ -138,9 +168,11 @@ end
 
 function M.start(auto_enabled, on_change)
   if running and running.cancel then running.cancel() end
+  if save_timer then save_timer:kill(); save_timer = nil end
   running = nil
   enabled, listener, scope = auto_enabled, on_change, sync_store.scope()
   entries, dirty = sync_store.load_pending(), false
+  remember_persisted()
   for _, entry in ipairs(entries) do
     entry.phase = entry.auto and not enabled and "paused" or "queued"
   end
@@ -215,7 +247,7 @@ function M.shutdown()
   -- 保留事件循环等待 HTTP 确认，超时后未确认的记录留到下次启动。
   mp.keep_running = true
   flush()
-  if running then
+  if running or save_timer then
     mp.add_timeout(5, function()
       if #entries > 0 then
         mp.msg.warn("退出时仍有未确认的同步记录，下次启动时重试")

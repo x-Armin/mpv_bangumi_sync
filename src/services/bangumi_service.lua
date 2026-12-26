@@ -20,7 +20,7 @@ local function get_subject_eps(subject)
   return nil
 end
 
-local function maybe_complete_subject(subject_id, synced_ids, collection_status, subject_eps)
+local function maybe_complete_subject(subject_id, synced_ids, collection_status, subject_eps, can_complete)
   if not is_auto_complete_enabled() then return false end
 
   -- 必须读取远端完整列表，不能将本地尚未提交的格子视为已看。
@@ -61,6 +61,8 @@ local function maybe_complete_subject(subject_id, synced_ids, collection_status,
   end
   if subject_eps ~= #episodes then return false end
 
+  -- 列表和总话数查询都会让出执行权。提交前检查整部番剧，避免抢在撤销请求前标记看过。
+  if not can_complete(subject_id) then return false end
   local updated = bangumi_api.update_user_collection_status(subject_id, 2)
   if not response_succeeded(updated) then
     mp.msg.warn("单集已同步，但番剧自动标记看过失败: " .. tostring(subject_id))
@@ -127,8 +129,8 @@ function M.submit(batch)
 end
 
 -- 单集确认后才检查自动完结。完结查询失败不能让已成功的单集再次入队。
-function M.complete(subject_id, result)
-  return maybe_complete_subject(subject_id, result.ids, result.collection_status, result.subject_eps)
+function M.complete(subject_id, result, can_complete)
+  return maybe_complete_subject(subject_id, result.ids, result.collection_status, result.subject_eps, can_complete)
 end
 
 return M

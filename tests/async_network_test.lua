@@ -20,7 +20,14 @@ local function run()
     on_options_changed = function() end,
   }
   package.loaded["src.config"] = config
-  package.loaded["src.paths"] = {DATA_PATH = "memory", ensure_dir = function() end}
+  local lock_busy, save_timer
+  package.loaded["src.paths"] = {
+    DATA_PATH = "memory", ensure_dir = function() end,
+    with_file_lock = function(_, fn)
+      if lock_busy then return false, "busy" end
+      return fn()
+    end,
+  }
   package.loaded["src.paths"].get_data_path = function() return "memory" end
   config.panel = {res_x = 1700, res_y = 1000, dim_alpha = "90"}
   package.loaded["src.core.json_store"] = {
@@ -56,8 +63,12 @@ local function run()
     get_time = function() return now end,
     add_timeout = function(delay, tick)
       local t = {delay = delay, tick = tick}
-      t.kill = function() if retry_timer == t then retry_timer = nil end end
+      t.kill = function()
+        if retry_timer == t then retry_timer = nil end
+        if save_timer == t then save_timer = nil end
+      end
       if delay >= 10 then retry_timer = t end
+      if delay == 0.05 then save_timer = t end
       return t
     end,
     osd_message = function(msg) osd[#osd + 1] = msg end,
@@ -333,6 +344,90 @@ local function run()
   io.open, mp.get_time, mp.add_timeout = original_open, original_time, original_timeout
 
   local queue = require "src.services.sync_queue"
+  -- 两个实例先后启动，共用磁盘，内存队列彼此独立。
+  local function new_queue()
+    return assert(loadfile(dir .. "/../src/services/sync_queue.lua"))()
+  end
+  -- 旧文件没有 change_id。一个实例确认后，另一个实例保存其他集数时不应重新写回。
+  local file = utils.join_path("memory", "pending_syncs_" .. require("src.core.sync_store").scope() .. ".json")
+  files[file] = utils.format_json({entries = {
+    {subject_id = 99, episode_id = 103, storage_key = "test", status = 2, auto = true},
+  }})
+  local paused, recovering = new_queue(), new_queue()
+  paused.start(false)
+  recovering.start(true)
+  respond(request("/users/tester/collections/99"), {type = 3})
+  respond(request("-X PATCH"), {}, 204)
+  check(#saved() == 0, "旧格式队列确认后未清除")
+  paused.update({subject_id = 99, episode_id = 104, status = 2})
+  check(#saved() == 1 and saved()[1].episode_id == 104, "旧快照恢复了已经确认的记录")
+  respond(request("/users/tester/collections/99"), {type = 3})
+  respond(request("-X PUT"), {}, 204)
+
+  local other = new_queue()
+  other.start(true)
+  lock_busy = true
+  queue.update({subject_id = 99, episode_id = 101, status = 2, auto = true,
+    storage = {batch_sync_threshold = 0}})
+  check(save_timer and #saved() == 0, "锁占用期间应等待重试")
+  lock_busy = false
+  other.update({subject_id = 99, episode_id = 102, status = 2})
+  save_timer.tick()
+  check(#saved() == 2, "另一实例覆盖了待提交的集数")
+  respond(request("/users/tester/collections/99"), {type = 3})
+  respond(request("-X PUT"), {}, 204)
+  check(#saved() == 1 and saved()[1].episode_id == 101, "另一实例清空了未确认的进度")
+
+  -- 从同一条待提交记录恢复的旧请求，不能清掉其他实例的新目标。
+  local restored_queue = new_queue()
+  restored_queue.start(true)
+  local old_lookup = request("/users/tester/collections/99")
+  respond(old_lookup, {type = 3})
+  local old_write = request("-X PATCH")
+  other.update({subject_id = 99, episode_id = 101, status = 0})
+  local newer = request("/users/tester/collections/99")
+  respond(old_write, {}, 204)
+  check(#saved() == 1 and saved()[1].status == 0, "迟到的确认删除了新目标")
+  queue.update({subject_id = 99, episode_id = 101, status = 0})
+  check(#saved() == 1, "旧实例撤销时误删了新记录")
+  respond(newer, {type = 3})
+  respond(request("-X PUT"), {}, 204)
+  check(#saved() == 0, "新目标确认后未删除")
+
+  -- 完结检查的两次网络等待中都有机会撤销。检查结束后不应发出条目 PATCH。
+  config.options.enable_auto_complete = true
+  for _, undo_id in ipairs({102, 101}) do
+    queue.update({subject_id = 99, episode_id = 102, status = 2})
+    respond(request("/users/tester/collections/99"), {type = 3, subject = undo_id == 102 and {eps = 2} or nil})
+    respond(request("-X PUT"), {}, 204)
+    local listing = request("/collections/99/episodes")
+    local function undo_episode()
+      queue.update({subject_id = 99, episode_id = undo_id, status = 0})
+    end
+    if undo_id == 102 then undo_episode() end
+    respond(listing, {total = 2, data = {episode(101, 1, 2), episode(102, 2, 2)}})
+    if undo_id == 101 then
+      local subject = request("/subjects/99")
+      undo_episode()
+      respond(subject, {eps = 2})
+    end
+    local correction = request("/users/tester/collections/99")
+    respond(correction, {type = 3})
+    respond(request("-X PUT"), {}, 204)
+    check(#saved() == 0, "撤销后没有完成更正")
+  end
+  -- 其他播放器仍有待撤销的记录时，也不能使用之前的列表自动完结。
+  queue.update({subject_id = 99, episode_id = 102, status = 2})
+  respond(request("/users/tester/collections/99"), {type = 3, subject = {eps = 2}})
+  respond(request("-X PUT"), {}, 204)
+  local last_list = request("/collections/99/episodes")
+  other.update({subject_id = 99, episode_id = 101, status = 0})
+  local other_undo = request("/users/tester/collections/99")
+  respond(last_list, {total = 2, data = {episode(101, 1, 2), episode(102, 2, 2)}})
+  check(requests[#requests] == other_undo, "未识别另一播放器的撤销")
+  respond(other_undo, {type = 3})
+  respond(request("-X PUT"), {}, 204)
+  config.options.enable_auto_complete = false
   local function enqueue(id)
     queue.update({subject_id = 99, episode_id = id, runtime_id = 100002, auto = true, status = 2,
       storage = {key = "test", batch_sync_threshold = 2}})
@@ -376,6 +471,17 @@ local function run()
   respond(request("/collections/99/episodes"), {total = 2, data = {episode(101, 1, 2), episode(102, 2, 2)}})
   respond(request("-X PATCH"), {}, 204)
   check(not mp.keep_running, "同步结束后没有退出事件循环")
+
+  -- 退出时确认已经到达，但另一实例还在写文件，清除队列也必须等待落盘。
+  other.update({subject_id = 99, episode_id = 101, status = 0})
+  respond(request("/users/tester/collections/99"), {type = 3})
+  other.shutdown()
+  lock_busy = true
+  respond(request("-X PUT"), {}, 204)
+  check(mp.keep_running and save_timer and #saved() == 1, "退出时没有等待文件锁")
+  lock_busy = false
+  save_timer.tick()
+  check(not mp.keep_running and #saved() == 0, "退出前没有清除已确认的记录")
 end
 
 local ok, err = xpcall(run, debug.traceback)

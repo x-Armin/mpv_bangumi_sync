@@ -23,6 +23,9 @@ local function get_windows_fs()
     BOOL DeleteFileW(const uint16_t* lpFileName);
     BOOL MoveFileExW(const uint16_t* src, const uint16_t* dst, unsigned long flags);
     BOOL RemoveDirectoryW(const uint16_t* lpPathName);
+    void* CreateFileW(const uint16_t* path, unsigned long access, unsigned long share,
+      void* security, unsigned long disposition, unsigned long flags, void* template_file);
+    BOOL CloseHandle(void* handle);
     unsigned long GetLastError(void);
   ]]
 
@@ -118,6 +121,44 @@ local function remove_windows_dir(path)
 
   local err = fs.kernel32.GetLastError()
   return err == 2 or err == 3
+end
+
+-- 仅在读改写同一个本地文件时持锁，回调不能等待网络或挂起协程。
+local function acquire_lock(path)
+  if mp.get_property_native("platform") == "windows" then
+    local fs = get_windows_fs()
+    local wide = fs and utf8_to_wide(path:gsub("/", "\\"))
+    if not wide then return nil end
+    -- OPEN_ALWAYS，禁止共享。进程异常退出时系统也会释放句柄。
+    local invalid = fs.ffi.cast("void*", -1)
+    local handle = fs.kernel32.CreateFileW(wide, 0x40000000, 0, nil, 4, 0x80, nil)
+    if handle == invalid then
+      return nil, fs.kernel32.GetLastError() == 32 and "busy" or nil
+    end
+    return function() fs.kernel32.CloseHandle(handle) end
+  else
+    -- 非 LuaJIT 的 mpv 也可用。mkdir 不带 -p，只有创建者可进入。
+    local info = mp_utils.file_info(path)
+    if info and info.is_dir and os.time() - info.mtime > 60 then
+      os.remove(path) -- 仅回收异常退出遗留的空目录
+    end
+    local result = mp.command_native({
+      name = "subprocess", args = {"mkdir", path}, playback_only = false, capture_stderr = true,
+    })
+    if result and result.status == 0 then
+      return function() os.remove(path) end
+    end
+    return nil, mp_utils.file_info(path) and "busy" or nil
+  end
+end
+
+function M.with_file_lock(path, fn)
+  local release, reason = acquire_lock(path .. ".lock")
+  if not release then return false, reason end
+  local ok, result = pcall(fn)
+  release()
+  if not ok then mp.msg.error("更新文件失败: " .. tostring(result)) end
+  return ok and result
 end
 
 local function is_windows_root(path)
