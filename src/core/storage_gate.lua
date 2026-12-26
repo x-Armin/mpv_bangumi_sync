@@ -13,6 +13,25 @@ local function normalize_path(path)
   return path
 end
 
+local function match_storage_prefix(normalized_path, storage)
+  local normalized_storage = normalize_path(storage)
+  if not normalized_storage or normalized_storage == "" then
+    return nil
+  end
+  if normalized_storage:match("^/+$") then
+    if normalized_path:sub(1, 1) == "/" then
+      return 1
+    end
+    return nil
+  end
+  local base = normalized_storage:gsub("/+$", "")
+  local prefix = base .. "/"
+  if normalized_path == base or normalized_path:find(prefix, 1, true) == 1 then
+    return #prefix
+  end
+  return nil
+end
+
 function M.is_in_storage_path(file_path, storages)
   if not file_path or file_path == "" then
     return false
@@ -20,8 +39,7 @@ function M.is_in_storage_path(file_path, storages)
   local list = storages or (config.config and config.config.storages) or {}
   local normalized_path = normalize_path(file_path)
   for _, storage in ipairs(list) do
-    local normalized_storage = normalize_path(storage)
-    if normalized_storage and normalized_storage ~= "" and normalized_path:find(normalized_storage, 1, true) == 1 then
+    if match_storage_prefix(normalized_path, storage) then
       return true
     end
   end
@@ -36,11 +54,8 @@ function M.resolve_storage(file_path)
   local best = nil
   for _, group in ipairs((config.config and config.config.storage_groups) or {}) do
     for _, storage in ipairs(group.storages or {}) do
-      local normalized_storage = normalize_path(storage)
-      if normalized_storage
-        and normalized_storage ~= ""
-        and normalized_path:find(normalized_storage, 1, true) == 1 then
-        local len = #normalized_storage
+      local len = match_storage_prefix(normalized_path, storage)
+      if len then
         if not best or len > best.match_length then
           best = {
             key = group.key,
