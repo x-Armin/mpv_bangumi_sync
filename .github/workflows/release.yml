@@ -4,8 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version, e.g. v1.1.1"
+        description: "发布版本，例如 v1.2.0 或 v1.3.0-beta.1"
         required: true
+        type: string
+      upgrade_notes:
+        description: "升级提醒（检查缓存和配置兼容性，如需迁移或清理请填写，置于自动发布说明之前）"
+        required: false
         type: string
       prerelease:
         description: "Mark as pre-release"
@@ -29,15 +33,32 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Validate version
+      - name: Validate release versions
+        shell: python
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          if ! echo "$VERSION" | grep -Eq '^v[0-9]+(\.[0-9]+){1,2}(-[A-Za-z0-9._-]+)?$'; then
-            echo "Invalid version: $VERSION"
-            echo "Expected examples: v1.1.1, v1.1.1-beta.1"
-            exit 1
-          fi
+          import os
+          import re
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+){1,2}(?:-[A-Za-z0-9._-]+)?", version):
+              raise SystemExit("Invalid release version. Expected v1.2.0 or v1.3.0-beta.1")
+
+          lua = Path("main.lua").read_text(encoding="utf-8-sig")
+          versions = re.findall(r'^\s*local\s+SCRIPT_VERSION\s*=\s*"([^"\n]+)"\s*$', lua, re.M)
+          config = Path("mpv_bangumi_sync.conf").read_text(encoding="utf-8-sig")
+          header = f"# mpv_bangumi_sync {version} 配置示例"
+          failed = False
+          if versions != [version[1:]]:
+              failed = True
+              print(f'::error file=main.lua::Expected one SCRIPT_VERSION = "{version[1:]}"')
+          if config.partition("\n")[0].strip() != header:
+              failed = True
+              print(f"::error file=mpv_bangumi_sync.conf,line=1::Expected {header}")
+          if failed:
+              raise SystemExit(1)
 
       - name: Build package
         run: |
@@ -53,19 +74,24 @@ jobs:
           VERSION: ${{ inputs.version }}
           PRERELEASE: ${{ inputs.prerelease }}
           DRAFT: ${{ inputs.draft }}
+          UPGRADE_NOTES: ${{ inputs.upgrade_notes }}
         run: |
-          FLAGS="--generate-notes"
+          FLAGS=(--generate-notes)
+
+          if [ -n "$UPGRADE_NOTES" ]; then
+            FLAGS+=("--notes=## 升级提醒"$'\n\n'"$UPGRADE_NOTES"$'\n\n')
+          fi
 
           if [ "$PRERELEASE" = "true" ]; then
-            FLAGS="$FLAGS --prerelease"
+            FLAGS+=(--prerelease)
           fi
 
           if [ "$DRAFT" = "true" ]; then
-            FLAGS="$FLAGS --draft"
+            FLAGS+=(--draft)
           fi
 
           gh release create "$VERSION" \
             "dist/mpv_bangumi_sync.zip" \
             --target "$GITHUB_SHA" \
             --title "$VERSION" \
-            $FLAGS
+            "${FLAGS[@]}"
