@@ -112,25 +112,28 @@ function M.wrap_text(s, fs, max_w, max_lines)
 end
 
 -- 两段宽度换行: 前 n1 行用 w1 宽, 之后用 w2 宽 (简介绕开封面时用)
-function M.wrap_two(s, fs, w1, n1, w2, max_lines)
-    s = tostring(s or ""):gsub("[\r\n]+", " ")
-    local lines, cur, w = {}, "", 0
-    local max_w = w1
-    for _, ch in ipairs(M.utf8_chars(s)) do
-        local cw = M.char_w(ch, fs)
-        if w + cw > max_w and #cur > 0 then
-            lines[#lines + 1] = cur
-            cur, w = "", 0
-            if #lines >= n1 then max_w = w2 end
+function M.wrap_two(s, fs, w1, n1, w2, max_lines, measure)
+    local chars = M.utf8_chars(tostring(s or ""):gsub("[\r\n]+", " "))
+    local lines, first = {}, 1
+    measure = measure or function(text) return M.text_width(text, fs) end
+    while first <= #chars and #lines < max_lines do
+        local width = #lines < n1 and w1 or w2
+        local last_line = #lines + 1 == max_lines
+        local function candidate(last)
+            local suffix = last_line and last < #chars and "…" or ""
+            return table.concat(chars, "", first, last) .. suffix
         end
-        cur = cur .. ch
-        w = w + cw
-    end
-    if #cur > 0 then lines[#lines + 1] = cur end
-    if max_lines and #lines > max_lines then
-        local lw = (max_lines <= n1) and w1 or w2
-        lines[max_lines] = M.truncate_w(lines[max_lines], fs, lw - M.text_width("…", fs)) .. "…"
-        for i = max_lines + 1, #lines do lines[i] = nil end
+        -- 先扩大试排范围，再二分找到能放下的最长前缀。
+        local lo, hi = first, math.min(first + math.max(1, math.ceil(width / fs)), #chars)
+        while hi < #chars and measure(candidate(hi)) <= width do
+            lo, hi = hi, math.min(first + 2 * (hi - first), #chars)
+        end
+        while lo < hi do
+            local mid = math.ceil((lo + hi) / 2)
+            if measure(candidate(mid)) <= width then lo = mid else hi = mid - 1 end
+        end
+        lines[#lines + 1] = candidate(lo)
+        first = lo + 1
     end
     return lines
 end
@@ -149,7 +152,7 @@ function M.rect_path(w, h, r)
 end
 
 function M.push_rect(A, x, y, w, h, r, fill, fill_a, line, line_a, bw)
-    local t = fmt("{\\an7\\pos(%g,%g)\\p1\\shad0\\bord%d", x, y, bw or 0)
+    local t = fmt("{\\an7\\pos(%g,%g)\\blur0\\p1\\shad0\\bord%d", x, y, bw or 0)
     if fill then
         t = t .. "\\1c" .. M.bgr(fill) .. fmt("\\1a&H%s&", fill_a or "00")
     else
@@ -165,7 +168,7 @@ end
 
 function M.push_text(A, x, y, s, fs, color, o2)
     o2 = o2 or {}
-    local t = fmt("{\\an%d\\pos(%g,%g)\\fs%g\\bord0\\shad0\\c%s",
+    local t = fmt("{\\an%d\\pos(%g,%g)\\blur0\\fs%g\\bord0\\shad0\\c%s",
         o2.align or 4, x, y, fs, M.bgr(color))
     if o2.alpha then t = t .. fmt("\\1a&H%s&", o2.alpha) end
     if o2.bold then t = t .. "\\b1" end
@@ -174,13 +177,13 @@ function M.push_text(A, x, y, s, fs, color, o2)
 end
 
 function M.push_hline(A, x, y, w, color, alpha)
-    A[#A + 1] = fmt("{\\an7\\pos(%g,%g)\\p1\\shad0\\bord0\\1c%s\\1a&H%s&}"
+    A[#A + 1] = fmt("{\\an7\\pos(%g,%g)\\blur0\\p1\\shad0\\bord0\\1c%s\\1a&H%s&}"
         .. "m 0 0 l %g 0 l %g 1.5 l 0 1.5{\\p0}",
         x, y, M.bgr(color), alpha or "50", w, w)
 end
 
 function M.push_dim(A, alpha, w, h)
-    A[#A + 1] = fmt("{\\an7\\pos(0,0)\\p1\\shad0\\bord0\\1c&H000000&\\1a&H%s&}"
+    A[#A + 1] = fmt("{\\an7\\pos(0,0)\\blur0\\p1\\shad0\\bord0\\1c&H000000&\\1a&H%s&}"
         .. "m 0 0 l %g 0 l %g %g l 0 %g{\\p0}", alpha, w, w, h, h)
 end
 

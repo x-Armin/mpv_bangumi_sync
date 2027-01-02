@@ -403,6 +403,32 @@ local function push_tabbar(A)
     end
 end
 
+-- 用同一字体试排简介。只缓存最近一次排版，避免鼠标悬停重绘时重复测量。
+local summary_cache = {}
+local function summary_lines(text, side_w, n_side, full_w, max_lines)
+    local w, h = mp.get_osd_size()
+    if not w or w <= 0 or h <= 0 then
+        return ass.wrap_two(text, 22, side_w, n_side, full_w, max_lines)
+    end
+    local key = table.concat({w, h, side_w, n_side, full_w, max_lines, mp.get_property("osd-font", "")}, "/")
+    if summary_cache.key == key and summary_cache.text == text then return summary_cache.lines end
+
+    local probe = mp.create_osd_overlay("ass-events")
+    probe.hidden, probe.compute_bounds = true, true
+    probe.res_x, probe.res_y = w, h
+    local style = fmt("{\\an7\\pos(0,0)\\q2\\blur0\\bord0\\shad0\\fs%g}", 22 * h / H)
+    local function measure(line)
+        probe.data = style .. ass.ass_escape(line)
+        local bounds = probe:update()
+        if bounds and bounds.x1 and bounds.x1 > 0 then return bounds.x1 * W / w end
+        return ass.text_width(line, 22)
+    end
+    local lines = ass.wrap_two(text, 22, side_w - 8, n_side, full_w - 8, max_lines, measure)
+    probe:remove()
+    summary_cache = {key = key, text = text, lines = lines}
+    return lines
+end
+
 -- 页签 1: 概览 ---------------------------------------------------------------
 local function render_overview(A)
     local y = CT
@@ -430,7 +456,7 @@ local function render_overview(A)
     local y_sum = y
     local n_side = math.max(0, math.ceil((CT + ui_cover.H - y_sum) / 32))
     local max_lines = math.max(4, math.floor((CB - y_sum + 8) / 32))
-    local lines = ass.wrap_two(data.summary or "暂无简介", 22, side_w + 500, n_side, full_w, max_lines)
+    local lines = summary_lines(data.summary or "暂无简介", side_w, n_side, full_w, max_lines)
     for i, ln in ipairs(lines) do
         ass.push_text(A, PX + 40, y + (i - 1) * 32 + 11, ln, 22, C.body, { align = 4 })
     end
